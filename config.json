@@ -14,7 +14,6 @@
   },
   "driving": {
     "max_speed": 80,
-    "allow_rule_violations_when_clear": true,
     "repair_threshold": 0.3,
     "fuel_threshold": 0.15,
     "urgent_fuel": 0.08,

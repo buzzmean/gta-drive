@@ -213,12 +213,15 @@ class Scene:
     objects: list
     provider: str
     milliseconds: float
+    visual_motion: float | None = None
+    camera_issue: str | None = None
 
 
 class Perception:
     def __init__(self, directory, cpu=False, fov=75):
         self.segment = Model(Path(directory) / "twinlitenet.onnx", cpu)
         self.detect = Model(Path(directory) / "yolov8n.onnx", cpu)
+        self.previous_view = None
         self.fov = fov
 
     def analyze(self, frame):
@@ -232,8 +235,26 @@ class Perception:
         road, lines = mask(da, size, road=True), mask(ll, size)
         objects, ego_box = _decode_objects(raw, transform, size, self.fov)
         provider = "/".join(dict.fromkeys((self.segment.provider, self.detect.provider)))
+        # Sparse optical flow on forward scenery; ignore sky, HUD and ego body.
+        gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (192, 108))[32:63].copy()
+        motion = None
+        if self.previous_view is not None:
+            points = cv2.goodFeaturesToTrack(self.previous_view, 60, .02, 4)
+            if points is not None and len(points) >= 8:
+                moved, status, _ = cv2.calcOpticalFlowPyrLK(self.previous_view, gray, points, None)
+                valid = status.ravel().astype(bool)
+                if valid.sum() >= 8:
+                    motion = float(np.median(np.linalg.norm((moved-points)[valid, 0], axis=1)))
+        self.previous_view = gray
+        camera_issue = None
+        if ego_box is None:
+            camera_issue = "ego_geometry_unobserved"
+        else:
+            x1, y1, x2, y2 = ego_box
+            if (x2-x1) > 2.5*(y2-y1) or abs((x1+x2)/2-size[0]/2) > .12*size[0]:
+                camera_issue = "oblique_ego_view"
         return Scene(road, lines, lane_geometry(road, lines, ego_box),
-                     objects, provider, ms)
+                     objects, provider, ms, motion, camera_issue)
 
 
 def overlay(frame, scene, status=""):

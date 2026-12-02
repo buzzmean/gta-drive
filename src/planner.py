@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .corridor import Corridor, evaluate
 from .control import STEER_DEAD_ZONE
 
 
@@ -50,6 +51,9 @@ def plan(scene, cruise, match, speed, frame=None):
                 target, reason = limit, "obstacle_limit"
     if lane is None:
         return 0., 0., "lane_lost"
+    path = evaluate(scene, int(np.sign(steer)) if abs(steer) > .35 else 0)
+    if path.state != Corridor.CONFIRMED:
+        return 0., 0., path.reason
     return target, steer, reason
 
 
@@ -69,15 +73,13 @@ class TaxiPlanner:
         self.reset()
 
     def reset(self):
-        self.unbraked_at = None
-        self.slow_since = None
-        self.restart_pending = False
-        self.reverse_until = self.retry_after = 0.
-        self.reverse_steer = 0.
-        self.exit_steer = None
-        self.exit_until = 0.
-        self.turn_stalled_since = None
-        self.turn_reverse_until = None
+        self.choice = self.pending = None
+        self.confirmations = 0
+        self.failed = set()
+        self.stall_since = self.progress_since = None
+        self.pulses = 0
+        self.progress_unobserved = False
+        self.diagnostics = {}
 
     def road_steering(self, scene, gps, branch):
         lane = scene.lane
@@ -101,46 +103,6 @@ class TaxiPlanner:
                 and np.count_nonzero(road) >= .12 * road.size
                 and front.size > 0 and np.count_nonzero(front) >= .30*front.size)
 
-    def join_road(self, scene, now):
-        road = scene.drivable_area
-        h, w = road.shape
-        band = road[int(.28*h):max(int(.28*h)+1, int(.78*h))]
-        _, labels, stats, centers = cv2.connectedComponentsWithStats((band != 0).astype(np.uint8))
-        # A usable component must also reach the near approach, not just
-        # occupy space in the distance or at the very edge of the frame.
-        approach = labels[int(.56*h)-int(.28*h):, int(.25*w):max(int(.25*w)+1, int(.75*w))]
-        counts = np.bincount(approach.ravel(), minlength=len(stats))
-        usable = np.flatnonzero((counts >= max(4, .07*approach.size))
-                                & (stats[:, cv2.CC_STAT_AREA] >= .065*band.size))
-        usable = usable[usable != 0]
-        if usable.size:
-            best = usable[np.argmax(stats[usable, cv2.CC_STAT_AREA])]
-            x = centers[best, 0]
-            if now < self.retry_after:
-                # Choose a different point on the visible pavement after backing up.
-                _, columns = np.nonzero(labels == best)
-                x = np.percentile(columns, 30 if self.reverse_steer > 0 else 70)
-            steer = float(np.clip(2*(x+.5)/w-1, -.75, .75))
-            limit = min(12., self.d["yard_speed"]) if abs(steer) > .20 else self.d["yard_speed"]
-            return Motion(min(limit, self.d["max_speed"]), steer, "join_road")
-        return Motion(reason="join_road_search")
-
-    def reverse_direction(self, road, nearby):
-        h, w = road.shape
-        band = road[int(.4*h):int(.78*h)]
-        scores = []
-        for left, right in ((0, w//2), (w//2, w)):
-            side = band[:, left:right]
-            score = np.count_nonzero(side)/max(1, side.size)
-            for obj in nearby:
-                x, _, width, _ = obj.box
-                overlap = max(0, min(right, x+width)-max(left, x))
-                score -= overlap/max(1, width) * self.d["stop_distance_m"]/max(1., obj.distance)
-            scores.append(score)
-        if abs(scores[1]-scores[0]) < .02:
-            return -.8 if self.reverse_steer >= 0 else .8
-        return .8 if scores[1] > scores[0] else -.8
-
     @staticmethod
     def branch_ahead(road, gps):
         # A branch opens out on the requested side ahead of the car.
@@ -151,191 +113,119 @@ class TaxiPlanner:
         return (ahead.size and near.size and np.count_nonzero(road) >= .30*road.size
                 and np.count_nonzero(ahead)/ahead.size >= max(.65, np.count_nonzero(near)/near.size + .20))
 
-    def uturn(self, scene, direction, speed, now, gps):
-        width = scene.drivable_area.shape[1]
-        blocked = any(obj.name != "traffic light" and obj.distance <= self.d["stop_distance_m"]
-                      and obj.box[0] < .65*width and obj.box[0]+obj.box[2] > .35*width
-                      for obj in scene.objects)
-        if gps is None or speed is None or speed >= 15 or blocked:
-            self.turn_stalled_since = None
-            if self.turn_reverse_until is not None:
-                self.turn_reverse_until = min(now, self.turn_reverse_until)
-            return Motion(reason="uturn_wait" if blocked or gps is None or speed is None else "uturn_slow")
-        if self.turn_reverse_until is None:
-            if speed >= 2:
-                self.turn_stalled_since = None
-            elif self.turn_stalled_since is None:
-                self.turn_stalled_since = now
-            elif now - self.turn_stalled_since > 1.5:
-                self.turn_reverse_until = now + .9
-        if self.turn_reverse_until is not None and now < self.turn_reverse_until:
-            if speed < self.d["reverse_limit"]:
-                return Motion(0, -direction, "uturn_reverse", True, self.turn_reverse_until)
-            self.turn_reverse_until = now
-        return Motion(min(14., self.d["max_speed"]), direction, "uturn_forward", True)
+    def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True,
+               speed_estimated=False, throttle_applied=False):
+        candidates = [evaluate(scene, direction) for direction in (0, -1, 1)]
+        available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
+        self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
+                                failed=sorted(self.failed), reason="pending")
+        def stop(reason, state=Corridor.UNKNOWN):
+            self.choice = self.pending = None
+            self.confirmations = self.pulses = 0
+            self.stall_since = self.progress_since = None
+            self.diagnostics.update(state=state, reason=reason)
+            return Motion(reason=reason)
 
-    def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True, speed_estimated=False):
-        if intent.motion == "uturn":
-            self.exit_until = 0.
-            self.unbraked_at = None
-            self.slow_since = None
-            self.restart_pending = False
-            self.reverse_until = 0.
-            return self.uturn(scene, intent.turn_direction, speed, now, hud.nav.gps_angle)
-        self.turn_stalled_since = self.turn_reverse_until = None
         if intent.motion == "stop" or speed is None:
-            self.exit_until = 0.
-            self.unbraked_at = None
-            self.slow_since = None
-            self.restart_pending = False
-            self.reverse_until = 0.
-            return Motion()
-        if intent.motion == "pump":
-            motion = Motion(self.d["pump_speed"], float(np.clip(2*(intent.pump_x-.5), -1, 1)), "pump_approach")
-        elif intent.motion == "join_road" or scene.lane is None:
-            motion = self.join_road(scene, now)
-            if intent.motion == "drive" and motion.target == 0:
-                motion = Motion(reason="lane_lost")
-        elif hud.nav.gps_angle is None:
-            self.reset()
-            return Motion(reason="gps_lost")
+            return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
+        if red:
+            return stop("red_light", Corridor.BLOCKED)
+        if any(c.reason == "person" for c in candidates):
+            return stop("pedestrian", Corridor.BLOCKED)
+        if any(o.name != "traffic light" and o.distance <= self.d["stop_distance_m"]
+               and o.box[0] < .65*scene.drivable_area.shape[1]
+               and o.box[0]+o.box[2] > .35*scene.drivable_area.shape[1] for o in scene.objects):
+            return stop("close_obstacle", Corridor.BLOCKED)
+
+        nav = hud.nav
+        desired = 0.
+        if intent.motion == "uturn":
+            if speed >= 15 or not nav.has_route_line:
+                return stop("uturn_wait")
+            desired = intent.turn_direction
+            available.intersection_update({intent.turn_direction})
+        elif intent.motion == "pump":
+            desired = 2*intent.pump_x-1
+        elif nav.has_route_line and nav.gps_angle is not None:
+            desired = nav.gps_angle
+        elif intent.motion == "drive" and nav.gps_angle is None:
+            return stop("gps_lost")
+
+        # A failed corridor remains excluded through missing observations,
+        # stops and OCR dropouts. Only sustained observed travel clears it.
+        moving = scene.visual_motion
+        if speed >= 5 and not speed_estimated and moving is not None and moving >= 1:
+            if self.progress_since is None:
+                self.progress_since = now
+            elif now-self.progress_since >= 2.:
+                self.failed.clear()
         else:
-            lane = scene.lane
-            branch = self.branch_ahead(scene.drivable_area, hud.nav.gps_angle)
-            steer = self.road_steering(scene, hud.nav.gps_angle, branch)
-            cruise = min(60., self.d["max_speed"])
-            severity = abs(lane.lane_offset) if abs(lane.lane_offset) > .35 else 0.
-            if branch:
-                severity = max(.5, severity)
-            target = cruise * (1-self.d["turn_slowdown"]*min(severity, 1.))
-            if hud.nav.near_checkpoint:
-                target = min(target, self.d["approach_speed"])
-            if self.reverse_until <= now < self.retry_after and abs(lane.lane_offset) <= .25:
-                # Straighten out of the reverse arc along visible pavement.
-                h, w = scene.drivable_area.shape
-                side = slice(int(.32*w), w//2) if self.reverse_steer > 0 else slice(w//2, int(.68*w))
-                exit_path = scene.drivable_area[int(.50*h):int(.72*h), side]
-                if exit_path.size and np.count_nonzero(exit_path) >= .65*exit_path.size:
-                    steer -= .25*self.reverse_steer
-                    target = min(20., target)
-            motion = Motion(target, float(np.clip(steer, -1, 1)), "navigate")
+            self.progress_since = None
+        if self.progress_unobserved:
+            return stop("progress_unobserved")
+        if self.choice is not None and self.choice in available and recovery_enabled:
+            if not speed_estimated and speed < 3 and (moving is None or moving < 1):
+                if throttle_applied:
+                    if self.stall_since is None:
+                        self.stall_since = now
+                    self.pulses += 1
+                if self.pulses >= 2 and now-self.stall_since > self.d["stuck_seconds"]:
+                    if moving is None:
+                        self.progress_unobserved = True
+                        return stop("progress_unobserved")
+                    self.failed.add(self.choice)
+                    self.diagnostics["failed"] = sorted(self.failed)
+                    return stop("no_progress")
+            else:
+                self.stall_since = None
+                self.pulses = 0
+        available -= self.failed
+        if len(self.failed) >= 2 or not available:
+            blocked = any(c.state == Corridor.BLOCKED for c in candidates)
+            return stop("attempts_exhausted" if len(self.failed) >= 2 else "no_confirmed_exit",
+                        Corridor.BLOCKED if blocked else Corridor.UNKNOWN)
 
-        road = scene.drivable_area
-        h, w = road.shape
-        nearby = [obj for obj in scene.objects if obj.name != "traffic light"
-                  and obj.distance <= self.d["lookahead_m"]]
-        if (intent.motion in ("join_road", "drive") and self.reverse_until <= now < self.retry_after
-                and motion.target > 0 and recovery_enabled):
-            if self.exit_steer is None and speed < 3:
-                # Only pick a side with pavement on the near approach. A confirmed
-                # route breaks the tie when either side is accessible.
-                options = []
-                for sign, side in ((-1, slice(int(.18*w), w//2)), (1, slice(w//2, int(.82*w)))):
-                    patch = road[int(.50*h):int(.75*h), side]
-                    coverage = np.count_nonzero(patch)/max(1, patch.size)
-                    obstructed = any(obj.distance <= self.d["stop_distance_m"]
-                                     and obj.box[0] < side.stop and obj.box[0]+obj.box[2] > side.start
-                                     for obj in nearby)
-                    if coverage >= .25 and not obstructed:
-                        gps = hud.nav.gps_angle if hud.nav.has_route_line else None
-                        preference = gps if gps is not None and abs(gps) >= .35 else -self.reverse_steer
-                        options.append((coverage + .12*sign*preference, sign))
-                if options:
-                    self.exit_steer = .75 * max(options)[1]
-                    self.exit_until = now + self.d["exit_turn_seconds"]
-            if now < self.exit_until and self.exit_steer is not None:
-                side = slice(int(.18*w), w//2) if self.exit_steer < 0 else slice(w//2, int(.82*w))
-                patch = road[int(.50*h):int(.75*h), side]
-                if patch.size and np.count_nonzero(patch) >= .25*patch.size:
-                    motion = Motion(min(12., motion.target), self.exit_steer, "exit_forward")
-                else:
-                    motion = Motion(reason="exit_wait")
-        center = intent.pump_x if intent.motion == "pump" else (scene.lane.center[0]/w if scene.lane else .5)
-        def in_path(obj, x):
-            left, _, width, _ = obj.box
-            return left/w < x+self.d["corridor_half_width"] and (left+width)/w > x-self.d["corridor_half_width"]
+        # Keep a confirmed choice while it remains feasible. GPS only ranks
+        # admissible alternatives; a checkpoint bearing never opens a corridor.
+        fork = (scene.lane is not None and abs(scene.lane.lane_offset) <= .25 and nav.has_route_line
+                and abs(desired) >= .35 and self.branch_ahead(scene.drivable_area, desired))
+        route_side = int(np.sign(desired))
+        if fork and route_side in available:
+            available.intersection_update({route_side})
+        if self.choice not in available:
+            preferred = 0 if 0 in available else min(available, key=lambda d: (abs(d-desired), d))
+            if self.pending != preferred:
+                self.pending = preferred
+                self.confirmations = 0
+                self.pulses = 0
+                self.stall_since = None
+            self.choice = None
+            self.confirmations += 1
+            if self.confirmations < 3:
+                self.diagnostics["reason"] = "confirming_exit"
+                return Motion(reason="confirming_exit")
+            self.choice = preferred
 
-        blockers = [obj for obj in nearby if in_path(obj, center)]
-        if motion.reason in ("join_road", "exit_forward") or (motion.reason == "navigate" and now < self.retry_after):
-            destination = .5 + motion.steer/2
-            blockers = [obj for obj in nearby
-                        if obj.box[0]/w < max(.5, destination)+self.d["corridor_half_width"]
-                        and (obj.box[0]+obj.box[2])/w > min(.5, destination)-self.d["corridor_half_width"]]
-        clear = not blockers
-        may_cross = self.d["allow_rule_violations_when_clear"] and not nearby
-        def road_band(start, end):
-            a, b = sorted(np.clip([start, end], 0, 1))
-            y1, y2 = self.d["pass_y_band"]
-            return np.s_[int(y1*h):max(int(y1*h)+1, int(y2*h)), int(a*w):max(int(a*w)+1, int(b*w))]
-
-        def solid_between(start, end):
-            band = scene.lane_lines[road_band(start, end)]
-            return band.size > 0 and band.any(axis=1).mean() >= self.d["solid_row_fraction"]
-
-        if scene.lane and not may_cross and intent.motion == "drive" and solid_between(center, center+motion.steer*self.d["pass_offset"]):
-            motion = Motion(motion.target, float(np.clip(scene.lane.lane_offset, -1, 1)), "hold_lane")
-        if red and not may_cross:
-            motion = Motion(reason="red_light")
-        elif blockers:
-            nearest = min(blockers, key=lambda o: o.distance)
-            speed_limit = max(0., 2*(nearest.distance-self.d["stop_distance_m"]))
-            motion = Motion(min(motion.target, speed_limit), motion.steer, "obstacle")
-            if (now >= self.exit_until and scene.lane and intent.motion == "drive" and all(o.name != "person" for o in nearby)
-                    and nearest.distance > self.d["stop_distance_m"]):
-                for direction in (1, -1):
-                    alt = center + direction*self.d["pass_offset"]
-                    if not .1 <= alt <= .9 or any(in_path(o, alt) for o in nearby):
-                        continue
-                    a, b = sorted((center, alt))
-                    region = road_band(a, b)
-                    if road[region].mean() < self.d["min_pass_road"]:
-                        continue
-                    if solid_between(a, b):
-                        continue
-                    motion = Motion(min(motion.target, self.d["approach_speed"]), direction*.65, "pass")
-                    break
-
-        waiting = motion.reason == "red_light" or any(o.name == "person" for o in nearby)
-        impact = self.unbraked_at is not None and now-self.unbraked_at <= .8 and speed < 3
-        if speed >= 10 and motion.target > 0 and speed <= motion.target+10:
-            self.unbraked_at = now
-        elif speed < 3 or motion.target <= 0 or speed > motion.target+10:
-            self.unbraked_at = None
-        if not recovery_enabled or intent.motion not in ("drive", "join_road") or waiting:
-            self.unbraked_at = None
-            self.slow_since = None
-            self.reverse_until = 0.
-            self.restart_pending = False
-        elif self.restart_pending:
-            self.restart_pending = False
-            if speed < 3:
-                self.reverse_until = now+self.d["reverse_seconds"]
-                self.retry_after = self.reverse_until+self.d["recovery_cooldown"]
-                return Motion(0, self.reverse_steer, "stuck_reverse", clear, self.reverse_until)
-        elif now < self.reverse_until:
-            if speed < self.d["reverse_limit"]:
-                return Motion(0, self.reverse_steer, "stuck_reverse", clear, self.reverse_until)
-            self.reverse_until = 0.
-        elif speed >= 3 or now < self.retry_after:
-            self.slow_since = None
-        else:
-            wants_gas = motion.target-speed > 5
-            if not wants_gas:
-                self.slow_since = None
-            elif self.slow_since is None:
-                self.slow_since = now
-            stalled = self.slow_since is not None and now-self.slow_since > self.d["stuck_seconds"]
-            blocked = any(o.distance <= self.d["stop_distance_m"] for o in blockers)
-            if impact or stalled or blocked or motion.reason in ("join_road_search", "lane_lost"):
-                self.exit_steer = None
-                self.exit_until = 0.
-                self.reverse_steer = self.reverse_direction(road, nearby)
-                self.slow_since = None
-                if stalled or impact:
-                    self.restart_pending = True
-                    return Motion(reason="stuck_recovery", action="engine")
-                self.reverse_until = now+self.d["reverse_seconds"]
-                self.retry_after = self.reverse_until+self.d["recovery_cooldown"]
-                return Motion(0, self.reverse_steer, "stuck_reverse", clear, self.reverse_until)
-        target = min(14., motion.target) if speed_estimated else motion.target
-        return Motion(target, motion.steer, motion.reason, clear)
+        direction = self.choice
+        steer = direction*.65
+        reason = "join_road"
+        target = min(self.d["yard_speed"], 12 if direction else 16)
+        if intent.motion == "uturn":
+            reason, target = "uturn_forward", 12
+        elif intent.motion == "pump":
+            reason, target = "pump_approach", self.d["pump_speed"]
+        elif intent.motion == "drive" and scene.lane:
+            reason = "pass" if direction else "navigate"
+            if not direction:
+                gps = nav.gps_angle if nav.has_route_line and nav.gps_angle is not None else 0.
+                branch = self.branch_ahead(scene.drivable_area, gps)
+                steer = self.road_steering(scene, gps, branch)
+                # The confirmed central tube constrains lateral deflection.
+                steer = float(np.clip(steer, -.25, .25))
+                severity = abs(scene.lane.lane_offset) if abs(scene.lane.lane_offset) > .35 else 0.
+                target = min(60., self.d["max_speed"])*(1-self.d["turn_slowdown"]*max(severity, .5 if branch else 0))
+        if nav.near_checkpoint:
+            target = min(target, self.d["approach_speed"])
+        target = min(target, self.d["max_speed"], 14 if speed_estimated else target)
+        self.diagnostics.update(state="CONFIRMED", reason=reason, selected=direction)
+        return Motion(target, steer, reason, True)

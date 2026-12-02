@@ -1,0 +1,72 @@
+"""Read the parking DVR without instantiating any keyboard, gamepad or menu adapter."""
+import argparse
+import json
+from inspect import signature
+from pathlib import Path
+from time import monotonic
+
+import cv2
+
+from .ai_perception import Perception
+from .config import load_config, pixels
+from .control import Sample, drive_decision
+from .hud_perception import HUDPerception
+from .planner import TaxiPlanner, red_signal
+from .speedometer import SpeedHistory, Speedometer
+from .taxi_fsm import State, TaxiFSM
+
+
+def replay(path):
+    cfg = load_config()
+    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    sensors, meter = HUDPerception(cfg), Speedometer()
+    speeds, planner, mission = SpeedHistory(), TaxiPlanner(cfg), TaxiFSM(cfg)
+    mission.enter(State.DRIVE_TO_PICKUP, 14., "JOIN_ROAD")
+    feedback_supported = "throttle_applied" in signature(planner.decide).parameters
+    capture = cv2.VideoCapture(str(path))
+    try:
+        if not capture.isOpened():
+            raise OSError(path)
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        applied_throttle = False
+        for half_second in range(28, 59):
+            t = half_second / 2
+            frame_id = round(t * fps)
+            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
+            ok, frame = capture.read()
+            if not ok:
+                raise ValueError(f"Missing video frame {frame_id}")
+            captured = monotonic()
+            meter.roi = pixels(cfg["speed_roi"], frame.shape)
+            speed = speeds.update(meter.read(frame), t)
+            scene = ai.analyze(frame)
+            model_time = monotonic()
+            hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t)
+            intent = mission.update(hud, speed if speeds.last_valid == t else None, t,
+                                    on_road=planner.on_road(scene))
+            red = any(o.name == "traffic light" and red_signal(frame, o.box) for o in scene.objects)
+            motion = planner.decide(scene, hud, intent, speed, t, red, recovery_enabled=mission.on_delivery_leg,
+                                    speed_estimated=speeds.last_valid != t,
+                                    **({"throttle_applied": applied_throttle} if feedback_supported else {}))
+            sample = Sample(t, speed, speeds.last_valid, motion.target, motion.steer, None, motion.reason,
+                            taxi_state=mission.state.value, reverse_until=motion.reverse_until)
+            keys, reason = drive_decision(sample, t, 14.)
+            applied_throttle = "w" in keys
+            yield dict(frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
+                       model_age_ms=(monotonic()-model_time)*1000, speed=speed, estimated=speeds.last_valid != t,
+                       gps_angle=hud.nav.gps_angle, has_route_line=hud.nav.has_route_line,
+                       line_quality=getattr(hud.nav, "line_quality", None), speed_source="rapidocr" if speeds.last_valid == t else "held" if speed is not None else "unknown",
+                       camera_issue=getattr(scene, "camera_issue", None), visual_motion=getattr(scene, "visual_motion", None), detections=len(scene.objects), state=mission.state.value, phase=mission.phase,
+                       action=motion.action or intent.action, recovery=sorted(getattr(planner, "failed", ())),
+                       target=motion.target, steer=motion.steer, reason=motion.reason,
+                       simulated_keys=sorted(keys), adapter="dry-run", applied=[], control_reason=reason,
+                       corridor=getattr(planner, "diagnostics", None))
+    finally:
+        capture.release()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("video", type=Path)
+    for row in replay(parser.parse_args().video):
+        print(json.dumps(row), flush=True)

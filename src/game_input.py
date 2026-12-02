@@ -19,6 +19,12 @@ class XboxController:
     def set_steer(self, value):
         self.pad.left_joystick_float(x_value_float=max(-1., min(1., value)), y_value_float=0.)
 
+    def drive(self, throttle, brake, reverse, steer):
+        if sum(value > 0 for value in (throttle, brake, reverse)) > 1:
+            raise ValueError("Conflicting longitudinal inputs")
+        # GTA maps both actions onto LT. The controller authorizes them separately.
+        self.write(throttle, brake or reverse, steer)
+
     def write(self, throttle, brake, steer):
         self.set_throttle(throttle)
         self.set_brake(brake)

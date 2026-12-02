@@ -72,6 +72,7 @@ def test_preview_draws_only_surviving_motorcycle():
     background = np.zeros((1, 2, 4, 4), np.float32)
     background[:, 0] = 4  # confident background for the soft road threshold
     ai = Perception.__new__(Perception)
+    ai.previous_view = None
     ai.fov = 75
     ai.segment = Mock(provider="CPU")
     ai.segment.run.return_value = [background, background]

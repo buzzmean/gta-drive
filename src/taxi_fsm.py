@@ -20,6 +20,13 @@ class Intent:
     turn_direction: int = 0
 
 
+@dataclass(frozen=True)
+class OrderEvent:
+    order_id: int
+    stage: str
+    observed: float  # active mission clock, same domain as update(now)
+
+
 class TaxiFSM:
     def __init__(self, config):
         self.d = config["driving"]
@@ -43,6 +50,8 @@ class TaxiFSM:
         self.behind_since = None
         self.turn_direction = 0
         self.uturn_after = 0.
+        self.order_id = 0
+        self.stopped = False
         self.road_frames = 0
 
     def phase_to(self, phase, now, action=None):
@@ -113,7 +122,12 @@ class TaxiFSM:
             return Intent("uturn", turn_direction=self.turn_direction)
         return Intent("drive")
 
-    def update(self, hud, speed, now, *, access_blocked=False, on_road=True):
+    def update(self, hud, speed, now, *, access_blocked=False, on_road=True, event=None, stop=False, accepted=True):
+        self.stopped |= stop
+        if self.stopped:
+            return Intent()
+        confirmed = (event is not None and self.order_id > 0 and event.order_id == self.order_id
+                     and self.since <= event.observed <= now and now-event.observed <= 1.)
         stopped = speed is not None and speed <= 1
         if (self.state != State.REPAIR and hud.health is not None
                 and hud.health < self.d["repair_threshold"] and now >= self.repair_after):
@@ -140,7 +154,8 @@ class TaxiFSM:
         if self.state == State.REFUEL:
             return self.refuel(hud, stopped, now)
         if self.state == State.TAKE_ORDER:
-            if self.phase in ("confirm", "retry") and visible and not hud.dialog_open:
+            if self.phase in ("confirm", "retry") and visible and not hud.dialog_open and accepted:
+                self.order_id += 1
                 self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
                 self.road_frames = 0
                 return self.drive_intent(nav, on_road, now, speed)
@@ -166,22 +181,15 @@ class TaxiFSM:
             if not self.arrival_armed:
                 return self.drive_intent(nav, on_road, now, speed)
         if self.state == State.DRIVE_TO_PICKUP:
-            if self.was_near and visible and not nav.near_checkpoint:
-                # The game accepted the pickup from the moving car.
-                return self.enter(State.DRIVE_TO_DROPOFF, now)
-            if self.was_near and not visible:
-                self.remember_route(nav)
-                return self.enter(State.PICKUP, now, "stop")
             self.was_near = nav.near_checkpoint
             if nav.arrived_at_checkpoint or (access_blocked and nav.near_checkpoint):
                 self.remember_route(nav)
                 return self.enter(State.PICKUP, now, "stop")
             return self.drive_intent(nav, on_road, now, speed)
         if self.state == State.PICKUP:
-            changed = self.new_route_visible(nav) or (visible and not nav.near_checkpoint)
-            attempt_finished = (self.pickup_attempt_at is not None
-                                and now - self.pickup_attempt_at >= 6.0)
-            if self.phase in ("stop", "wait", "verify") and (changed or attempt_finished):
+            # A marker leaving the minimap or an interaction timeout is not
+            # proof of loading the delivery. Await a scoped stage receipt.
+            if confirmed and event.stage == "picked_up":
                 return self.enter(State.DRIVE_TO_DROPOFF, now)
             if self.phase == "stop" and stopped:
                 return self.phase_to("wait", now)
@@ -201,12 +209,7 @@ class TaxiFSM:
                 return self.phase_to("deliver", now)
             self.was_near = nav.near_checkpoint
         if self.phase == "deliver":
-            if nav.arrived_at_checkpoint:
-                self.missing_since = None
-            elif self.missing_since is None:
-                self.missing_since = now
-            if (stopped and self.missing_since is not None
-                    and now-self.missing_since >= self.t["route_clear_delay"]):
+            if confirmed and event.stage == "delivered" and stopped:
                 return self.enter(State.TAKE_ORDER, now)
             return Intent()
         return self.drive_intent(nav, on_road, now, speed)

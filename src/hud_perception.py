@@ -39,6 +39,7 @@ class Navigation:
     arrived_at_checkpoint: bool = False
     route_bits: int = 0
     has_route_line: bool = False
+    line_quality: str = "absent"
 
 
 class MinimapNavigator:
@@ -117,6 +118,7 @@ class MinimapNavigator:
         route.fill(0)
         angle, curve = marker_angle, 0.
         has_line = False
+        quality = "absent"
         if x.size:
             radii, angles = polar(x, y)
             ids = labels[y, x]
@@ -127,6 +129,7 @@ class MinimapNavigator:
             span = np.maximum(2*widths/w, 2*heights/h)
             touches_ring = np.isin(ids, ids[ring])
             seeds = np.flatnonzero((radii <= c["route_seed_radius"]) & touches_ring & (span[ids] >= .18))
+            anchored = bool(seeds.size)
             if not seeds.size:
                 # From a courtyard the visible route may cross the ring without
                 # reaching the arrow. Require a long, thin stroke in that case.
@@ -135,6 +138,7 @@ class MinimapNavigator:
                 seeds = np.flatnonzero(ring & (span[ids] >= .30) & thin[ids])
             if seeds.size:
                 has_line = True
+                quality = "center_connected" if anchored else "ring_only"
                 chosen = ids[seeds[np.argmin(radii[seeds])]]
                 keep = ids == chosen
                 route[y[keep], x[keep]] = 255
@@ -150,7 +154,7 @@ class MinimapNavigator:
         tiles = cv2.resize(route | marker_mask, (16,16), interpolation=cv2.INTER_AREA)
         bits = int.from_bytes(np.packbits(tiles >= c["route_tile_intensity"]).tobytes(), "big")
         steering = None if angle is None else float(np.clip(angle/(pi/2), -1, 1))
-        return Navigation(steering, min(1., curve), distance <= c["near_radius"], arrived, bits, has_line)
+        return Navigation(steering, min(1., curve), distance <= c["near_radius"], arrived, bits, has_line, quality)
 
 
 @dataclass(frozen=True)

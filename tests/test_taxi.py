@@ -11,7 +11,7 @@ from src.control import Control, Sample, drive_decision
 from src.game_input import ActionCancelled, GameActions, open_gamepad
 from src.hud_perception import HUD, HUDPerception, MinimapNavigator, Navigation, Pump, central_dialog_visible
 from src.planner import TaxiPlanner
-from src.taxi_fsm import Intent, State, TaxiFSM
+from src.taxi_fsm import Intent, OrderEvent, State, TaxiFSM
 
 
 @pytest.fixture
@@ -43,14 +43,14 @@ def test_complete_order(config, on_foot):
         assert f.update(IDLE, None, 12).action == "unlock"
         assert f.update(IDLE, None, 13).action == "exit_enter"
         assert f.update(ROAD, 0, 15).action == "engine"
-    f.update(ROAD, 0, 16)
+    f.update(ROAD, 0, 16, event=OrderEvent(f.order_id, "picked_up", 16))
     assert f.state == State.DRIVE_TO_DROPOFF
     assert f.update(ROAD, 20, 17).motion == "drive"
     assert f.update(ZONE, 5, 18).motion == "stop"
     f.update(ZONE, 0, 19)
     f.update(IDLE, 0, 20)
     assert f.state == State.DRIVE_TO_DROPOFF
-    f.update(IDLE, 0, 22)
+    f.update(IDLE, 0, 22, event=OrderEvent(f.order_id, "delivered", 22))
     assert f.state == State.TAKE_ORDER
     assert f.update(IDLE, 0, 23).action == "/cmenu"
 
@@ -107,17 +107,17 @@ def test_pickup_fallback_runs_once_and_times_out(config):
     assert f.state == State.PICKUP
     for t in (11, 12, 20, 30):
         assert f.update(ZONE, 0, t).action is None
-        assert f.state == State.DRIVE_TO_DROPOFF
+        assert f.state == State.PICKUP
 
 
-def test_pickup_accepts_changed_route_while_marker_still_near(config):
+def test_pickup_waits_for_receipt_with_changed_route_while_marker_still_near(config):
     f = TaxiFSM(config)
     f.enter(State.DRIVE_TO_PICKUP, 0)
     f.update(ZONE, 10, 1)
     f.update(ZONE, 0, 2)
     changed = replace(ZONE, nav=replace(ZONE.nav, gps_angle=.9))
     assert f.update(changed, 0, 3).action is None
-    assert f.state == State.DRIVE_TO_DROPOFF
+    assert f.state == State.PICKUP
 
 
 def test_late_gps_cancels_retry(config):
@@ -270,19 +270,14 @@ def test_join_road_from_courtyard_then_follow_line(config, leg):
     def step(hud, view, t, speed=0):
         intent = f.update(hud, speed, t, on_road=p.on_road(view))
         return p.decide(view, hud, intent, speed, t, recovery_enabled=f.on_delivery_leg)
-    assert step(marker, scene, 0).steer > 0
-    motion = step(marker, scene, 1.2)
-    assert motion.reason == "join_road" and 0 < motion.target <= 22
-    assert step(marker, scene, 1.21).action == "engine"
-    assert step(marker, scene, 1.3).reason == "stuck_reverse"
-    assert step(ROAD, scene, 4, 8).reason == "join_road"
-    captured = replace(scene, lane=Lane((100,60), 0, 0), drivable_area=np.ones_like(road))
-    assert step(ROAD, replace(captured, drivable_area=road*0), 5, 8).reason == "join_road_search"
-    assert step(ROAD, replace(captured, lane=Lane((170,60), .7, 0)), 6, 8).reason == "join_road"
-    assert step(marker, captured, 7, 8).reason == "join_road"
-    assert step(ROAD, captured, 8, 8).reason == "join_road"
-    assert step(ROAD, captured, 8.1, 8).reason == "join_road"
-    assert step(ROAD, captured, 8.2, 8).reason == "navigate"
+    assert step(marker, scene, 0).target == 0
+    assert step(marker, scene, 1.3).reverse_until == 0
+    road[:, 15:185] = 1
+    captured = replace(scene, lane=Lane((100,60), 0, 0))
+    assert step(ROAD, captured, 4, 8).target == 0
+    step(ROAD, captured, 4.1, 8)
+    motion = step(ROAD, captured, 4.2, 8)
+    assert motion.reason == "navigate" and motion.target > 0
     assert f.state == leg and f.phase == "open"
 
 
@@ -364,36 +359,14 @@ def test_pumps_and_order_rows(config):
     assert hud.available_order(frame) == "order_row_2"
 
 
-def test_turns_obstacles_lights_and_stuck_recovery(config):
-    p = TaxiPlanner(config)
-    road = np.ones((100,200),np.uint8)
-    scene = Scene(road, np.zeros_like(road), Lane((100,60),0,0), [], "CPU", 1)
-    straight = replace(IDLE, nav=Navigation(0))
-    def motion(t, speed, hud=straight, red=False):
-        return p.decide(scene,hud,Intent("drive"),speed,t,red)
-    cruise = motion(1,30,red=True)
-    assert cruise.clear_corridor and cruise.target == min(60, config["driving"]["max_speed"])
-    assert motion(2,30,ROAD).target == cruise.target
-    person = Detection("person",.9,(80,30,30,40),4)
-    scene.objects.append(person)
-    assert motion(3,10).target == 0
-    assert motion(3,10,red=True).reason == "red_light"
-    scene.objects[:] = [Detection("car",.9,(90,30,30,40),16)]
-    assert motion(4,8).reason == "pass"
-    p.d["allow_rule_violations_when_clear"] = False
-    scene.lane_lines[:] = 1
-    assert motion(4,8).reason == "obstacle"
-    scene.objects.clear()
-    assert motion(5,20,red=True).reason == "red_light"
-    motion(6,0)
-    assert motion(7.19,0).reason != "stuck_reverse"
-    assert motion(7.21,0).action == "engine"
-    recovery = motion(9.2,0)
-    assert recovery.reason == "stuck_reverse" and abs(recovery.steer) > .5
-    cmd = Sample(9.1,0,9.1,0,recovery.steer,0,recovery.reason,reverse_until=recovery.reverse_until)
-    assert "reverse" in drive_decision(cmd,9.11,6)[0]
-    assert "reverse" not in drive_decision(replace(cmd,captured=10.4,last_valid=10.4),10.4,6)[0]
-    assert motion(10.4,0).reason != "stuck_reverse"
+def test_stop_precedes_navigation_for_all_intents(config):
+    road = np.ones((100,200), np.uint8)
+    road[:, :15] = road[:, -15:] = 0
+    scene = Scene(road, road*0, Lane((100,60),0,0), [], "CPU", 1)
+    for intent in (Intent("drive"), Intent("pump", pump_x=.5), Intent("uturn", turn_direction=1)):
+        p = TaxiPlanner(config)
+        assert p.decide(scene, ROAD, intent, 0, 1, red=True).reason == "red_light"
+        assert p.decide(scene, ROAD, Intent("stop"), 0, 2, red=True).reason == "mission_stop"
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
@@ -401,22 +374,27 @@ def test_asphalt_priority_and_directional_fork(config, sign):
     p = TaxiPlanner(config)
     road = np.zeros((100, 200), np.uint8)
     road[:, 60:140] = 1
-    gps = replace(IDLE, nav=Navigation(-.70*sign))
+    gps = replace(IDLE, nav=Navigation(-.70*sign, has_route_line=True))
     scene = Scene(road, np.zeros_like(road), Lane((100,60), .60*sign, -sign), [], "CPU", 1)
     def steer(s):
         return p.decide(s, gps, Intent("drive"), 30, 0).steer
+    steer(scene)
+    steer(scene)
     assert steer(scene)*sign > 0
     straight = replace(scene, lane=Lane((100,60), 0, 0))
     assert abs(steer(straight)) <= .20
     opposite_side = slice(140, 200) if sign > 0 else slice(0, 60)
     road[38:54, opposite_side] = 1
     assert abs(steer(straight)) <= .20
-    road[38:54, :] = 1
+    road[38:54, :] = 0
+    road[38:54, 6:194] = 1
+    steer(straight)
+    steer(straight)
     assert steer(straight)*sign < -.20
 
 
 @pytest.mark.parametrize("leg", [State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF])
-def test_lane_lost_without_pavement_reverses_without_throttle(config, leg):
+def test_lane_lost_without_pavement_holds_without_reverse(config, leg):
     p = TaxiPlanner(config)
     f = TaxiFSM(config)
     f.enter(leg, 0)
@@ -425,12 +403,9 @@ def test_lane_lost_without_pavement_reverses_without_throttle(config, leg):
     def step(t):
         intent = f.update(ROAD, 0, t)
         return p.decide(scene, ROAD, intent, 0, t, recovery_enabled=f.on_delivery_leg)
-    reverse = step(0)
-    assert 1.0 <= reverse.reverse_until <= 1.2
-    assert abs(reverse.steer) >= .5 and reverse.action is None
-    assert step(.99).reason == "stuck_reverse"
-    assert step(reverse.reverse_until).reason == "lane_lost"
-    assert step(5).action is None
+    for t in (0, 1, 3, 5):
+        m = step(t)
+        assert m.target == m.reverse_until == 0 and m.reason == "no_confirmed_exit"
 
 
 def test_join_hold_requires_two_seconds_and_consecutive_moving_frames(config):
@@ -455,7 +430,7 @@ def test_weak_distant_and_side_pavement(config, mode):
     road[48:75, 120:175] = 1
     road[33:48] = 0
     side = p.decide(scene, ROAD, intent, 4, 1)
-    assert 0 < side.target <= 22 and 0 < side.steer < 1
+    assert side.target == 0  # isolated side patch does not reach the car
 
 
 @pytest.mark.parametrize("mode", ["join_road", "drive"])
@@ -465,31 +440,20 @@ def test_detected_and_invisible_obstructions(config, mode):
     p = TaxiPlanner(config)
     def step(t, speed):
         return p.decide(scene, ROAD, Intent(mode), speed, t)
-    # A slow launch at 2 km/h must still count as stalled.
-    assert step(0, 2).target > 7
-    assert step(1.19, 2).action is None
-    stalled = step(1.21, 2)
-    assert stalled.target == 0 and stalled.action == "engine"
-    reverse = step(1.3, 2)
-    assert reverse.reason == "stuck_reverse" and abs(reverse.steer) >= .5
-    assert 1 <= reverse.reverse_until - 1.3 <= 1.2
-    retry = step(reverse.reverse_until, 2)
-    assert 0 < retry.target <= 22 and retry.steer * reverse.steer < 0
-    p.reset()
+    road[:, :15] = road[:, -15:] = 0
+    for t in (0, .1, .2):
+        m = step(t, 2)
+    assert m.target > 7
+    # One low reading without observed throttle is not a failed maneuver.
+    assert step(1.5, 2).target > 0
     scene.objects.append(Detection("car", .9, (95, 40, 65, 40), 3))
-    blocked = step(0, 2)
-    assert blocked.reason == "stuck_reverse" and blocked.steer < 0 and blocked.target == 0
+    assert step(1.6, 2).reason == "close_obstacle"
     scene.objects.clear()
-    p.reset()
-    step(0, 14)
-    assert step(.25, 2).action == "engine"
-    assert step(.3, 2).reason == "stuck_reverse"
-    p.reset()
-    step(0, 14)
-    scene.objects.append(Detection("car", .9, (75,40,50,40), 4))
-    assert step(.1, 12).target == 0
-    scene.objects.clear()
-    assert step(.25, 2).action is None
+    scene.visual_motion = 0.
+    for i in range(25):
+        m = p.decide(scene, ROAD, Intent(mode), 2, 2+i/10, throttle_applied=True)
+        assert m.reverse_until == 0 and m.action is None
+    assert 0 in p.failed
 
 
 @pytest.mark.parametrize("estimated,limit", [(False, 16), (True, 14)])
@@ -499,39 +463,34 @@ def test_yard_target_with_confirmed_or_estimated_speed(config, estimated, limit)
     scene = Scene(road, road*0, None, [], "CPU", 1)
     def step(speed):
         return p.decide(scene, ROAD, Intent("join_road"), speed, 0, speed_estimated=estimated)
+    road[:, :15] = road[:, -15:] = 0
+    step(6)
+    step(6)
     assert step(6).target == limit
     road[:, :110] = 0
-    assert 0 < step(6).target <= 14
+    assert step(6).target == 0
     assert step(None).target == 0
 
 
-def test_soft_forward_exit_holds_direction_despite_gps_jitter(config):
+def test_failed_exit_stays_excluded_and_retry_is_bounded(config):
     p = TaxiPlanner(config)
-    road = np.ones((100, 200), np.uint8)
-    scene = Scene(road, road*0, None, [], "CPU", 1)
-    def step(t, gps):
-        hud = replace(ROAD, nav=replace(ROAD.nav, gps_angle=gps))
-        return p.decide(scene, hud, Intent("join_road"), 1, t)
-    step(0, .8)
-    assert step(1.21, .8).action == "engine"
-    reverse = step(1.3, .8)
-    start = reverse.reverse_until
-    assert step(start-.01, .8).reason == "stuck_reverse"
-    for delta, gps in [(0, .8), (.2, -.9), (.7, .1), (1.39, -.8)]:
-        t = start+delta
-        forward = step(t, gps)
-        assert forward.reason == "exit_forward" and forward.steer >= .6 and 0 < forward.target <= 14
-        sample = Sample(t, 1, t, forward.target, forward.steer, None, forward.reason)
-        for analog in (False, True):
-            assert drive_decision(sample, t, t, analog)[0] == {"w", "d"}
-            assert drive_decision(sample, t+.14, t, analog)[0] == {"d"}
-    assert step(start+1.41, -.8).reason == "join_road"
+    road = np.zeros((100, 200), np.uint8)
+    road[:, 10:190] = 1
+    scene = Scene(road, road*0, None, [], "CPU", 0, visual_motion=0.)
+    directions = []
+    for i in range(100):
+        m = p.decide(scene, ROAD, Intent("join_road"), 1, i/10, throttle_applied=True)
+        if m.target:
+            directions.append(m.steer)
+        assert m.reverse_until == 0
+    assert len(set(directions)) == 2 and len(p.failed) == 2
+    assert m.target == 0 and m.reason == "attempts_exhausted"
 
 
 def test_stuck_reverse_survives_inference_delay_and_one_missing_reading(monkeypatch):
     from threading import Lock
     from src.control import BrakeGuard
-    sample = Sample(10.3, 2, 10., 0, -.8, None, "stuck_reverse", reverse_until=11.1)
+    sample = Sample(10.3, 2, 10., 0, -.8, None, "stuck_reverse", reverse_until=11.1, rear_confirmed=True)
     ctl = Control.__new__(Control)
     ctl.sample, ctl.lock, ctl.held = sample, Lock(), set()
     ctl.brake_guard, ctl.brake_reading = BrakeGuard(), None
@@ -558,6 +517,9 @@ def test_straight_cruise_with_target_behind(config):
     scene = Scene(road, road*0, Lane((105,60), .05, 0), [], "CPU", 1)
     def drive(s, angle):
         return p.decide(s, replace(ROAD, nav=Navigation(angle)), Intent("drive"), 40, 0)
+    road[:, :15] = road[:, -15:] = 0
+    drive(scene, 1)
+    drive(scene, 1)
     motion = drive(scene, 1)
     assert 45 <= motion.target <= 60
     assert motion.steer == drive(scene, 0).steer
@@ -587,7 +549,7 @@ def test_uturn_trigger_alignment_and_cooldown(config, leg, sign):
 
 
 @pytest.mark.parametrize("direction", [-1, 1])
-def test_three_point_turn_waits_for_traffic_and_reverses_steering(config, direction):
+def test_turn_waits_for_traffic_and_requires_visible_path(config, direction):
     p = TaxiPlanner(config)
     road = np.ones((100, 200), np.uint8)
     scene = Scene(road, road*0, None, [], "CPU", 1)
@@ -596,8 +558,11 @@ def test_three_point_turn_waits_for_traffic_and_reverses_steering(config, direct
         return p.decide(scene, ROAD, turn, speed, t)
     assert step(0, 15).target == 0
     scene.objects.append(Detection("car", .9, (75,40,50,40), 4))
-    assert step(1, 0).reason == step(4, 0).reason == "uturn_wait"
+    assert step(1, 0).reason == step(4, 0).reason == "close_obstacle"
     scene.objects.clear()
+    road[:, :10] = road[:, -10:] = 0
+    step(4.5, 0)
+    step(4.6, 0)
     forward = step(5, 0)
     key = "d" if direction > 0 else "a"
     sample = Sample(5, 0, 5, forward.target, forward.steer, None, forward.reason)
@@ -605,13 +570,10 @@ def test_three_point_turn_waits_for_traffic_and_reverses_steering(config, direct
         assert drive_decision(sample, 5, 5, analog)[0] == {key, "w"}
         assert drive_decision(sample, 5.14, 5, analog)[0] == {key}
     assert step(6.5, 0).reason == "uturn_forward"
-    reverse = step(6.51, 0)
-    assert reverse.reverse_until == pytest.approx(7.41)
-    cmd = replace(sample, captured=6.51, last_valid=6.51, target=0, steering=reverse.steer,
-                  reason=reverse.reason, reverse_until=reverse.reverse_until)
-    assert drive_decision(cmd, 6.51, 5)[0] == {"reverse", "a" if direction > 0 else "d"}
-    assert step(7.40, 2).reason == "uturn_reverse"
-    assert step(reverse.reverse_until, 2) == forward
+    scene.drivable_area[:] = 0
+    for t in (6.51, 7.4, 9.):
+        motion = step(t, 0)
+        assert motion.target == motion.reverse_until == 0
 
 
 def test_gamepad_and_missing_driver(config):
@@ -642,7 +604,7 @@ def test_macro_scan_codes_coordinate_origin_and_cancellation(config):
     with pytest.raises(ActionCancelled):
         GameActions(lambda: False,config).unlock_doors()
 
-def test_default_entry_runs_order_without_real_input(monkeypatch, config):
+def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_path):
     from src import main_drive as drive
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -650,7 +612,8 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config):
     mask = np.ones(frame.shape[:2], np.uint8)
     scene = Scene(mask, mask*0, Lane((200,100),0,0), [], "CPU", 1)
     stream = Mock(region={"left": -100, "top": 40})
-    stream.read.side_effect = [frame]*6 + [None]
+    mask[:, :20] = mask[:, -20:] = 0
+    stream.read.side_effect = [frame+i for i in range(6)] + [None]
     monkeypatch.setattr(drive, "LiveScreenCapture", lambda region: nullcontext(stream))
     model = Mock()
     model.analyze.return_value = scene
@@ -662,14 +625,14 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config):
     sensors.read.side_effect = [IDLE]*3 + [ROAD]*3
     monkeypatch.setattr(drive, "HUDPerception", lambda cfg: sensors)
     driver = SimpleNamespace(active=True, emergency=False, done=Mock(), epoch=0,
-                             gamepad=None, submit=Mock(), observe_speed=Mock())
+                             gamepad=None, submit=Mock(), observe_speed=Mock(), consume_throttle=lambda: False)
     driver.done.is_set.return_value = False
     monkeypatch.setattr(drive, "Control", lambda *args, **kwargs: nullcontext(driver))
     actions = Mock()
     monkeypatch.setattr(drive, "GameActions", lambda *args: actions)
-    clock = iter([1,1,2,2,3,3,4,4.5,5,6])
+    clock = iter([v+.001*i for v in range(1,9) for i in range(4 if v in (1,2,3) else 3)])
     monkeypatch.setattr(drive, "monotonic", lambda: next(clock))
-    drive.main([])
+    drive.main(["--tick-log", str(tmp_path / "ticks.jsonl")])
     assert [c.args[0] for c in actions.execute.call_args_list] == ["/cmenu", "select_delivery", "menu_enter"]
     last = driver.submit.call_args.args[0]
     assert last.taxi_state == "DRIVE_TO_PICKUP" and last.target > 0 and last.backend == "SendInput"

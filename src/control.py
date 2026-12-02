@@ -7,7 +7,7 @@ from time import monotonic
 from .speedometer import SPEED_HOLD_SECONDS
 
 RELEASED = frozenset()
-SCAN_CODES = {"w": 0x11, "a": 0x1E, "s": 0x1F, "reverse": 0x1F, "d": 0x20,
+SCAN_CODES = {"space": 0x39, "w": 0x11, "a": 0x1E, "s": 0x1F, "reverse": 0x1F, "d": 0x20,
               "enter": 0x1C, "esc": 0x01, "down": 0x50}
 BRAKE_READING_TTL = .15
 MIN_BRAKE_SPEED = 10
@@ -96,6 +96,10 @@ class Sample:
     reverse_until: float = 0.
     reverse_limit: float = 5.
 
+    frame_id: int = 0
+    model_time: float = 0.
+    rear_confirmed: bool = False
+
     def current_speed(self, now):
         return self.speed if now <= self.last_valid + SPEED_HOLD_SECONDS else None
 
@@ -114,13 +118,16 @@ def drive_decision(sample, now, epoch, analog=False):
     fresh = sample.last_valid == sample.captured and now <= sample.captured + BRAKE_READING_TTL
     if sample.reason in ("stuck_reverse", "uturn_reverse"):
         recent = speed is not None if sample.reason == "stuck_reverse" else fresh
-        if recent and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
+        if sample.rear_confirmed and recent and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
             return {"reverse", "d" if sample.steering > 0 else "a"}, sample.reason
         return RELEASED, "recovery_stop"
     held_turn = sample.reason in ("uturn_forward", "exit_forward")
     pulse_time = elapsed if not analog or held_turn else 0.
     keys = keys_for(speed, sample.target, sample.steering, pulse_time,
                     lane_offset=sample.steering if sample.taxi_state else sample.lane, fresh=fresh)
+    if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "attempts_exhausted")
+            and fresh and speed is not None and 0 < speed < MIN_BRAKE_SPEED):
+        keys.add("space")
     if held_turn and speed is not None:
         keys.add("d" if sample.steering > 0 else "a")
     if speed is None:
@@ -153,6 +160,10 @@ class Control(AbstractContextManager):
         self.keyboard = keyboard
         self.device = ScanKeyboard()
         self.gamepad = open_gamepad() if prefer_gamepad else None
+        self.throttle_since_tick = False
+        self.trace = None
+        self.last_output = None
+        self.output_reason = "released"
         self.report = report
         self.lock = Lock()
         self.done = Event()
@@ -168,6 +179,21 @@ class Control(AbstractContextManager):
         self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
         self.worker = Thread(target=self.loop, daemon=True)
 
+    def consume_throttle(self):
+        with self.lock:
+            observed = self.throttle_since_tick
+            self.throttle_since_tick = False
+            return observed
+
+    def trace_output(self, **values):
+        if "w" in self.held:
+            self.throttle_since_tick = True
+        if getattr(self, "trace", None):
+            signature = (self.sample.frame_id, self.output_reason, frozenset(self.held), tuple(values.items()))
+            if signature != self.last_output:
+                self.last_output = signature
+                self.trace.emit(self.sample, "applied", reason=self.output_reason, keys=sorted(self.held), **values)
+
     def apply(self, keys):
         if self.gamepad is not None:
             speed = self.sample.speed or 0
@@ -177,9 +203,13 @@ class Control(AbstractContextManager):
                 brake = .32
             steer = self.sample.steering if keys & {"a", "d"} else 0.
             try:
-                self.gamepad.write(gas, brake, steer)
+                if ("space" in keys) != ("space" in self.held):
+                    self.device.send("space", "space" in keys)
+                self.gamepad.drive(gas, brake if "s" in keys else 0., brake if "reverse" in keys else 0., steer)
             except (OSError, RuntimeError) as exc:
                 print(f"Xbox disconnected ({exc}); switching to SendInput.", flush=True)
+                if "space" in keys or "space" in self.held:
+                    self.device.send("space", False)
                 self.gamepad = None
                 self.held.clear()
                 self.brake_guard.released()
@@ -189,6 +219,7 @@ class Control(AbstractContextManager):
             if "s" in self.held-keys:
                 self.brake_guard.released()
             self.held = set(keys)
+            self.trace_output(backend="gamepad", gas=gas, brake=brake if "s" in keys else 0., reverse=brake if "reverse" in keys else 0., steer=steer)
             return
         for k in self.held-keys:
             self.device.send(k, False)
@@ -200,6 +231,8 @@ class Control(AbstractContextManager):
             self.held.add(k)
             if k == "s":
                 self.brake_guard.pressed(monotonic(), self.brake_reading)
+
+        self.trace_output(backend="SendInput")
 
     def brake_allowed(self, now):
         return (self.brake_reading is not None and self.brake_reading >= MIN_BRAKE_SPEED
@@ -246,7 +279,12 @@ class Control(AbstractContextManager):
 
     def submit(self, sample):
         with self.lock:
+            if sample.captured < self.sample.captured or sample.captured < self.epoch or self.emergency:
+                return
             self.sample = sample
+            if sample.target <= 0 and "w" in self.held:
+                self.output_reason = sample.reason
+                self.apply(RELEASED)
 
     def loop(self):
         next_report = 0.
@@ -258,6 +296,7 @@ class Control(AbstractContextManager):
                     sample = self.sample
                     speed = sample.current_speed(now)
                     if self.emergency:
+                        self.output_reason = "emergency"
                         confirmed = self.brake_reading == 0 and self.brake_stamp >= self.epoch
                         self.apply({"s"} if self.brake_allowed(now) else RELEASED)
                         if confirmed:
@@ -269,6 +308,7 @@ class Control(AbstractContextManager):
                         if "s" in keys and (not self.brake_allowed(now) or
                                 (sample.target > 0 and self.brake_reading <= sample.target + 10)):
                             keys, reason = keys - {"s"}, "coast"
+                        self.output_reason = reason
                         self.apply(keys)
                         if now >= next_report:
                             report = (sample, speed, self.held.copy(), reason)

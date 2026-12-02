@@ -36,7 +36,8 @@ def test_lane_grace_releases_all_then_brakes():
 
 def test_launch_requires_clear_path_and_finish_stays_stopped():
     mask = np.zeros((100, 200), np.uint8)
-    scene = Scene(mask, mask, Lane((100, 60), 0, 0), [], "CPU", 0)
+    mask[:, 4:-4] = 1
+    scene = Scene(mask, mask*0, Lane((100, 60), 0, 0), [], "CPU", 0)
     def decide(speed, match=None):
         target, steer, reason = plan(scene, 45, match, speed)
         return drive_decision(Sample(10., speed, 10., target, steer, 0, reason), 10., 10.)
@@ -124,7 +125,8 @@ def test_overspeed_braking_requires_fresh_reading(speed, stamp, now, expected):
 @pytest.mark.parametrize("offset", [-.20, -.079, 0, .079, .20])
 def test_straight_cruise_and_dead_zone(offset):
     mask = np.zeros((100, 200), np.uint8)
-    scene = Scene(mask, mask, Lane((100, 60), offset, .8), [], "CPU", 0)
+    mask[:, 4:-4] = 1
+    scene = Scene(mask, mask*0, Lane((100, 60), offset, .8), [], "CPU", 0)
     target, steer, _ = plan(scene, 60., None, 45)
     assert target == 60.
     if abs(offset) < .08:
@@ -134,7 +136,8 @@ def test_straight_cruise_and_dead_zone(offset):
 def test_traffic_signal_controls_braking():
     mask = np.zeros((100, 200), np.uint8)
     obj = Detection("traffic light", .9, (95, 10, 10, 24), 20)
-    scene = Scene(mask, mask, Lane((100, 60), 0, 0), [obj], "CPU", 0)
+    mask[:, 4:-4] = 1
+    scene = Scene(mask, mask*0, Lane((100, 60), 0, 0), [obj], "CPU", 0)
     frame = np.zeros((100, 200, 3), np.uint8)
     for color, expected in [((0, 0, 255), {"s"}), ((0, 255, 0), {"w"})]:
         frame[12:17, 97:102] = color

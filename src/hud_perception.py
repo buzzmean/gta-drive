@@ -1,0 +1,266 @@
+from dataclasses import dataclass
+from math import atan2, pi
+
+import cv2
+import numpy as np
+
+from .config import pixels
+from .capture import crop
+
+
+def color_mask(image, bounds):
+    return cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), tuple(bounds[0]), tuple(bounds[1]))
+
+
+def arc_fraction(image, bounds, span=None):
+    rows = color_mask(image, bounds).any(axis=1)
+    height = len(rows)
+    if span is None:
+        active = np.flatnonzero(rows)
+        if not active.size:
+            return 0.
+        # A bottom-up gauge keeps its bottom endpoint even at low fill.
+        # Mirror its lower margin for a centered ROI.
+        bottom = int(active[-1]) + 1
+        if bottom <= height // 2:
+            return float(rows.mean())
+        top = height - bottom
+    else:
+        top = min(height - 1, round(span[0] * height))
+        bottom = max(top + 1, round(span[1] * height))
+    return float(rows[top:bottom].mean())
+
+
+@dataclass(frozen=True)
+class Navigation:
+    gps_angle: float | None = None
+    curvature: float = 0.
+    near_checkpoint: bool = False
+    arrived_at_checkpoint: bool = False
+    route_bits: int = 0
+    has_route_line: bool = False
+
+
+class MinimapNavigator:
+    def __init__(self, config):
+        self.c = config
+        self.arrival_frames = 0
+
+    def analyze(self, minimap):
+        c = self.c
+        h, w = minimap.shape[:2]
+        cx, cy = c["map_center"]
+        def polar(x, y):
+            dx, dy = (x/w-cx)*2, (cy-y/h)*2
+            return np.hypot(dx, dy), np.arctan2(dx, dy)
+
+        def inner_mask(color):
+            mask = color_mask(minimap, color)
+            mask[:4] = mask[-4:] = 0
+            mask[:, :4] = mask[:, -4:] = 0
+            return mask
+
+        # Delivery checkpoints can be clipped by the radar border. Both ends
+        # of OpenCV's hue range represent red.
+        hsv = cv2.cvtColor(minimap, cv2.COLOR_BGR2HSV)
+        red = (cv2.inRange(hsv, (0, 160, 150), (10, 255, 255))
+               | cv2.inRange(hsv, (170, 160, 150), (179, 255, 255)))
+        green = cv2.inRange(hsv, (40, 160, 150), (85, 255, 255))
+        delivery_angle = None
+        for color in (red, green):
+            count, labels, stats, centers = cv2.connectedComponentsWithStats(color)
+            candidates = []
+            for i in range(1, count):
+                _, _, width, height, size = stats[i]
+                if (size >= 12 and max(width, height) <= 3 * min(width, height)
+                        and size >= .55 * width * height):
+                    candidates.append(i)
+            if candidates:
+                best = max(candidates, key=lambda i: stats[i, cv2.CC_STAT_AREA])
+                delivery_distance, delivery_angle = polar(*centers[best])
+                marker_mask = cv2.compare(labels, int(best), cv2.CMP_EQ)
+                break
+        else:
+            marker_mask = inner_mask(c["marker_hsv"])
+        markers, _ = cv2.findContours(marker_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        locations = []
+        central_marker = False
+        large_area = w*h*c.get("arrival_min_area", .0015)
+        for contour in markers:
+            area = cv2.contourArea(contour)
+            if area < w*h*c["marker_min_area"] or area <= 0:
+                continue
+            x, y, mw, mh = cv2.boundingRect(contour)
+            if x <= 4 or y <= 4 or x+mw >= w-4 or y+mh >= h-4:
+                continue
+            hull = np.zeros((mh, mw), np.uint8)
+            cv2.fillConvexPoly(hull, cv2.convexHull(contour) - (x, y), 255)
+            filled = cv2.countNonZero(marker_mask[y:y+mh, x:x+mw] & hull)
+            if filled < .75 * cv2.countNonZero(hull):
+                continue
+            m = cv2.moments(contour)
+            location = polar(m["m10"]/m["m00"], m["m01"]/m["m00"])
+            if area < large_area and location[0] > c["near_radius"]:
+                continue
+            locations.append(location)
+            if area >= large_area:
+                radii, _ = polar(contour[:, 0, 0], contour[:, 0, 1])
+                central_marker |= bool(np.all(radii <= c["arrival_radius"]))
+        distance, marker_angle = min(locations, default=(float("inf"), None))
+        if delivery_angle is not None:
+            distance, marker_angle = delivery_distance, delivery_angle
+        self.arrival_frames = min(3, self.arrival_frames+1) if central_marker else 0
+        arrived = self.arrival_frames == 3
+        route = inner_mask(c["route_hsv"])
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(route)
+        y, x = np.nonzero(route)
+        route.fill(0)
+        angle, curve = marker_angle, 0.
+        has_line = False
+        if x.size:
+            radii, angles = polar(x, y)
+            ids = labels[y, x]
+            ring = (radii >= c["near_lookahead"]) & (radii <= c["far_lookahead"])
+            # A detached player arrow can be the closest white component.
+            # Only seed components that actually continue into the lookahead ring.
+            widths, heights = stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]
+            span = np.maximum(2*widths/w, 2*heights/h)
+            touches_ring = np.isin(ids, ids[ring])
+            seeds = np.flatnonzero((radii <= c["route_seed_radius"]) & touches_ring & (span[ids] >= .18))
+            if not seeds.size:
+                # From a courtyard the visible route may cross the ring without
+                # reaching the arrow. Require a long, thin stroke in that case.
+                length = np.maximum(widths, heights)
+                thin = stats[:, cv2.CC_STAT_AREA] <= .35 * length.astype(float)**2
+                seeds = np.flatnonzero(ring & (span[ids] >= .30) & thin[ids])
+            if seeds.size:
+                has_line = True
+                chosen = ids[seeds[np.argmin(radii[seeds])]]
+                keep = ids == chosen
+                route[y[keep], x[keep]] = 255
+                in_ring = keep & ring
+                radii, angles = radii[in_ring], angles[in_ring]
+                def bearing(radius):
+                    delta = np.abs(radii-radius)
+                    band = angles[delta <= delta.min()+.04]
+                    return atan2(float(np.sin(band).mean()), float(np.cos(band).mean()))
+                a, b = bearing(c["near_lookahead"]), bearing(c["far_lookahead"])
+                curve = abs((b-a+pi) % (2*pi)-pi) / (pi/2)
+                angle = b
+        tiles = cv2.resize(route | marker_mask, (16,16), interpolation=cv2.INTER_AREA)
+        bits = int.from_bytes(np.packbits(tiles >= c["route_tile_intensity"]).tobytes(), "big")
+        steering = None if angle is None else float(np.clip(angle/(pi/2), -1, 1))
+        return Navigation(steering, min(1., curve), distance <= c["near_radius"], arrived, bits, has_line)
+
+
+@dataclass(frozen=True)
+class Pump:
+    x: float
+    y: float
+    occupied: bool
+
+
+@dataclass(frozen=True)
+class HUD:
+    health: float | None
+    fuel: float | None
+    nav: Navigation
+    pumps: tuple = ()
+    order_row: str | None = None
+    dialog_open: bool = False
+
+
+def central_dialog_visible(frame):
+    """Require a bounded dark panel at screen center with visible UI content."""
+    h, w = frame.shape[:2]
+    scale = min(1., 640 / w)
+    if scale < 1:
+        frame = cv2.resize(frame, (640, max(1, round(h*scale))), interpolation=cv2.INTER_AREA)
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    dark = cv2.inRange(gray, 0, 85)
+    contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        x, y, width, height = cv2.boundingRect(contour)
+        if not (.18*w <= width <= .85*w and .12*h <= height <= .88*h
+                and x < w/2 < x+width and y < h/2 < y+height):
+            continue
+        if cv2.contourArea(contour) < .90*width*height:
+            continue
+        panel = frame[y:y+height, x:x+width]
+        if np.mean(dark[y:y+height, x:x+width] != 0) < .65:
+            continue
+        # A plain shadow or car body has no menu text or green action button.
+        foreground = color_mask(panel, ((0, 0, 170), (179, 80, 255)))
+        glyphs, _ = cv2.findContours(foreground, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        text_parts = [cv2.boundingRect(g) for g in glyphs]
+        if any(sum(abs(ty-y0) <= max(2, gh/2) for _, ty, _, _ in text_parts) >= 4
+               for _, y0, _, gh in text_parts if 2 <= gh <= height*.20):
+            return True
+        green = color_mask(panel, ((35, 75, 85), (90, 255, 255)))
+        buttons, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for button in buttons:
+            _, _, bw, bh = cv2.boundingRect(button)
+            if bw >= 2*bh and cv2.contourArea(button) >= max(.006*width*height, .65*bw*bh):
+                return True
+    return False
+
+
+class HUDPerception:
+    def __init__(self, config):
+        self.config = config
+        self.nav = MinimapNavigator(config["hud"])
+
+    def pumps(self, frame, objects):
+        h, w = frame.shape[:2]
+        c = self.config["hud"]
+        roi = pixels(c["pump_roi"], frame.shape)
+        mask = color_mask(crop(frame, roi), c["pump_hsv"])
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        pumps = []
+        for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+            area = cv2.contourArea(contour)
+            if not c["pump_min_area"] <= area/(w*h) <= c["pump_max_area"]:
+                continue
+            perimeter = cv2.arcLength(contour, True)
+            if 4*pi*area/max(1., perimeter**2) < c["pump_min_roundness"]:
+                continue
+            x, y, bw, bh = cv2.boundingRect(contour)
+            x, y = x + roi[0], y + roi[1]
+            occupied = False
+            for obj in objects:
+                if obj.name not in ("car", "truck", "bus", "motorcycle"):
+                    continue
+                ox, oy, ow, oh = obj.box
+                if ox < x+bw and x < ox+ow and y-bh <= oy+oh <= y+2*bh:
+                    occupied = True
+                    break
+            pumps.append(Pump((x+bw/2)/w, (y+bh/2)/h, occupied))
+            if len(pumps) == 3:
+                break
+        return tuple(pumps)
+
+    def available_order(self, frame):
+        c = self.config["hud"]
+        for key in c["order_rows"]:
+            x, y = self.config["ui_clicks"][key]
+            width, height = c["order_text_size"]
+            roi = pixels((x-width/2, y-height/2, width, height), frame.shape)
+            mask = color_mask(crop(frame, roi), c["order_text_hsv"])
+            density = cv2.countNonZero(mask) / mask.size
+            if c["order_text_min"] <= density <= c["order_text_max"]:
+                return key
+        return None
+
+    def read(self, frame, objects, *, vehicle_hud, find_pumps=False, find_orders=False, find_dialog=False):
+        c = self.config["hud"]
+        def read_bar(name):
+            if not vehicle_hud:
+                return None
+            roi = pixels(self.config[name+"_bar_roi"], frame.shape)
+            return arc_fraction(crop(frame, roi), c[name+"_hsv"], c.get(name+"_arc_span"))
+        minimap = crop(frame, pixels(self.config["minimap_roi"], frame.shape))
+        return HUD(read_bar("health"), read_bar("fuel"), self.nav.analyze(minimap),
+                   self.pumps(frame, objects) if find_pumps else (),
+                   self.available_order(frame) if find_orders else None,
+                   find_dialog and central_dialog_visible(frame))

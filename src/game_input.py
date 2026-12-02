@@ -1,0 +1,149 @@
+"""Windows menu actions and optional Xbox output."""
+import ctypes
+from time import sleep
+from .control import ScanKeyboard
+
+
+class XboxController:
+    def __init__(self, pad):
+        self.pad = pad
+        pad.reset()
+        pad.update()
+
+    def set_throttle(self, value):
+        self.pad.right_trigger_float(value_float=max(0., min(1., value)))
+
+    def set_brake(self, value):
+        self.pad.left_trigger_float(value_float=max(0., min(1., value)))
+
+    def set_steer(self, value):
+        self.pad.left_joystick_float(x_value_float=max(-1., min(1., value)), y_value_float=0.)
+
+    def write(self, throttle, brake, steer):
+        self.set_throttle(throttle)
+        self.set_brake(brake)
+        self.set_steer(steer)
+        self.pad.update()
+
+
+def open_gamepad(factory=None):
+    try:
+        if factory is None:
+            import vgamepad
+            factory = vgamepad.VX360Gamepad
+        return XboxController(factory())
+    except (ImportError, OSError, RuntimeError, AssertionError, AttributeError) as exc:
+        print(f"Xbox unavailable ({exc}); using SendInput.", flush=True)
+        return None
+
+
+class ActionCancelled(Exception):
+    pass
+
+
+class GameActions:
+    def __init__(self, allowed, config):
+        self.allowed = allowed
+        self.cfg = config
+        self.menu_keyboard = ScanKeyboard()
+
+    def _check(self):
+        if not self.allowed():
+            raise ActionCancelled()
+
+    @staticmethod
+    def _send(event):
+        from pynput._util.win32 import SendInput
+        if SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
+            raise OSError("Menu SendInput failed")
+
+    def _key(self, scan, unicode=False):
+        from pynput._util.win32 import INPUT, KEYBDINPUT
+        self._check()
+        event = INPUT(type=INPUT.KEYBOARD)
+        event.value.ki.wScan = scan
+        event.value.ki.dwFlags = KEYBDINPUT.UNICODE if unicode else KEYBDINPUT.SCANCODE
+        self._send(event)
+        try:
+            sleep(self.cfg["timing"]["key_hold"])
+        finally:
+            event.value.ki.dwFlags |= KEYBDINPUT.KEYUP
+            self._send(event)
+
+    def send_chat_command(self, cmd):
+        self._key(0x40)  # F6
+        sleep(self.cfg["timing"]["chat_open"])
+        for ch in cmd:
+            self._key(ord(ch), unicode=True)
+        self._key(0x1C)
+
+    def tap_menu(self, key, hold=None):
+        self._check()
+        self.menu_keyboard.send(key, True)
+        try:
+            sleep(self.cfg["timing"]["key_hold"] if hold is None else hold)
+        finally:
+            self.menu_keyboard.send(key, False)
+
+    def nearest_places(self):
+        half_interval = self.cfg["timing"]["down_interval"] / 2
+        for _ in range(17):
+            self.tap_menu("down", half_interval)
+            sleep(half_interval)
+        self.tap_menu("enter")
+
+    def toggle_engine(self):
+        self._key(0x1D)
+
+    def enter_exit_car(self):
+        self._key(0x21)
+
+    def _mouse(self, down, up):
+        from pynput._util.win32 import INPUT
+        self._check()
+        event = INPUT(type=INPUT.MOUSE)
+        event.value.mi.dwFlags = down
+        self._send(event)
+        try:
+            sleep(self.cfg["timing"]["key_hold"])
+        finally:
+            event.value.mi.dwFlags = up
+            self._send(event)
+
+    def unlock_doors(self):
+        self._mouse(0x20, 0x40)
+
+    def click_left(self, x, y):
+        from pynput._util.win32 import INPUT
+        api = ctypes.windll.user32
+        self._check()
+        left, top, width, height = (api.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+        move = INPUT(type=INPUT.MOUSE)
+        move.value.mi.dx = round((x-left)*65535/max(1, width-1))
+        move.value.mi.dy = round((y-top)*65535/max(1, height-1))
+        move.value.mi.dwFlags = 0x8000 | 0x4000 | 0x0001
+        self._send(move)
+        self._mouse(0x02, 0x04)
+
+    def execute(self, action, frame, origin):
+        if action.startswith("/"):
+            self.send_chat_command(action)
+        elif action == "engine":
+            self.toggle_engine()
+        elif action == "exit_enter":
+            self.enter_exit_car()
+        elif action == "unlock":
+            self.unlock_doors()
+        elif action == "close_menu":
+            self.tap_menu("esc")
+        elif action == "menu_enter":
+            self.tap_menu("enter")
+        elif action == "select_delivery":
+            self.tap_menu("down")
+            self.tap_menu("enter")
+        elif action == "nearest_places":
+            self.nearest_places()
+        else:
+            x, y = self.cfg["ui_clicks"][action]
+            h, w = frame.shape[:2]
+            self.click_left(origin[0]+round(x*(w-1)), origin[1]+round(y*(h-1)))

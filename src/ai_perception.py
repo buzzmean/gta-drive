@@ -1,0 +1,262 @@
+import ctypes
+import sys
+from ctypes import wintypes
+from dataclasses import dataclass
+from math import atan2, radians, tan
+from pathlib import Path
+from time import perf_counter
+import warnings
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+
+CLASSES = {0: ("person", 1.7), 2: ("car", 1.5), 3: ("motorcycle", 1.2),
+           5: ("bus", 3.2), 7: ("truck", 3.1), 9: ("traffic light", 0.9)}
+
+
+def create_preview_window(window_name):
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+        user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        hwnd = user32.FindWindowW(None, window_name)
+        if hwnd:
+            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)  # WDA_EXCLUDEFROMCAPTURE
+    except (AttributeError, OSError):
+        pass
+
+
+def blob(frame, size):
+    return cv2.dnn.blobFromImage(frame, 1 / 255, size, swapRB=True)
+
+
+def letterbox(frame, side=640):
+    h, w = frame.shape[:2]
+    scale = side / max(h, w)
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    x, y = (side - nw) // 2, (side - nh) // 2
+    canvas = np.full((side, side, 3), 114, np.uint8)
+    canvas[y:y+nh, x:x+nw] = cv2.resize(frame, (nw, nh))
+    return blob(canvas, (side, side)), (nw / w, nh / h, x, y)
+
+
+def mask(scores, size, *, road=False):
+    if scores.ndim != 4 or scores.shape[:2] != (1, 2):
+        raise ValueError(f"Unexpected segmentation shape {scores.shape}")
+    if road:
+        # For two logits, softmax(foreground) >= .25 iff their difference
+        # is at least log(.25/.75). This avoids exponentiating a full frame.
+        foreground = scores[0, 1] - scores[0, 0] >= np.float32(np.log(.25 / .75))
+    else:
+        foreground = scores[0, 1] > scores[0, 0]
+    labels = foreground.astype(np.uint8)
+    return cv2.resize(labels, size, interpolation=cv2.INTER_NEAREST)
+
+
+@dataclass(frozen=True)
+class Lane:
+    center: tuple
+    lane_offset: float
+    lane_heading: float  # radians, right is positive
+
+
+def lane_geometry(road, lines, ego_box=None):
+    h, w = road.shape
+    anchor = w // 2
+    points = []
+    ex1, ey1, ex2, ey2 = ego_box or (int(.28*w), int(.45*h), int(.72*w), int(.95*h))
+    margin = max(2, round(.02*w))
+    support = max(2, round(.01*w))
+    for y in np.unique(np.linspace(int(.28*h), int(.78*h), 41, dtype=int))[::-1]:
+        row = road[y].astype(bool)
+        obscured = ey1 <= y < ey2
+        if obscured:
+            left_pixels = np.flatnonzero(row[max(0, ex1-margin):ex1])
+            right_pixels = np.flatnonzero(row[ex2:ex2+margin])
+            if left_pixels.size >= support and right_pixels.size >= support:
+                # Connect only the gap supported by road on both sides of the car.
+                start = max(0, ex1-margin) + left_pixels[-1]
+                row[start:ex2+right_pixels[0]] = True
+        edges = np.flatnonzero(np.diff(np.r_[False, row, False]))
+        spans = [(l, r) for l, r in edges.reshape(-1, 2)
+                 if r-l >= max(2, .04*w) and l-.12*w <= anchor <= r+.12*w
+                 and not (ego_box is not None and obscured and ex1 <= l and r <= ex2)]
+        if not spans:
+            continue
+        l, r = min(spans, key=lambda span: abs(np.clip(anchor, *span) - anchor))
+        marks = np.flatnonzero(lines[y, l:r]) + l
+        if ego_box is not None and obscured:
+            marks = marks[(marks < ex1) | (marks >= ex2)]
+        left = marks[marks < anchor - 0.025*w]
+        right = marks[marks > anchor + 0.025*w]
+        if left.size or right.size:
+            l = left[-1] if left.size else l
+            r = right[0] if right.size else r-1
+            anchor = int((l+r)//2)
+        else:
+            anchor = round(l + .65 * (r-1-l))
+        points.append((anchor, y))
+    if len(points) < 2 or points[0][1] - points[-1][1] < max(1, .045*h):
+        return None
+    near, far = points[0], points[-1]
+    return Lane(far, (far[0]-w/2)/(w/2), atan2(far[0]-near[0], near[1]-far[1]))
+
+
+@dataclass(frozen=True)
+class Detection:
+    name: str
+    confidence: float
+    box: tuple
+    distance: float
+
+
+def is_ego_vehicle(name, x1, y1, x2, y2, w, h):
+    if name in ("person", "traffic light"):
+        return False
+    center_x = float(x1 + x2) / (2 * w)
+    if .28 <= center_x <= .72 and float(y2) / h >= .58 and float(x2 - x1) / w >= .16:
+        return True
+
+    # A wide, off-center box can still cover most of the player's vehicle.
+    left, right = .28 * w, .72 * w
+    top, bottom = .45 * h, .95 * h
+    overlap_w = max(0, min(x2, right) - max(x1, left))
+    overlap_h = max(0, min(y2, bottom) - max(y1, top))
+    return overlap_w * overlap_h >= .50 * (right - left) * (bottom - top)
+
+
+def _decode_objects(raw, transform, size, fov):
+    w, h = size
+    sx, sy, px, py = transform
+    if raw.ndim != 3 or raw.shape[:2] != (1, 84):
+        raise ValueError(f"Unexpected YOLO shape {raw.shape}")
+    rows = raw[0].T
+    ids = rows[:, 4:].argmax(axis=1)
+    scores = rows[np.arange(len(rows)), 4 + ids]
+    focal = 0.5 * w / tan(radians(fov / 2))
+    found = []
+    ego_box, ego_score = None, 0.
+    for label, (name, height) in CLASSES.items():
+        boxes, confidences = [], []
+        for row, score in zip(rows[(ids == label) & (scores > .35)], scores[(ids == label) & (scores > .35)]):
+            cx, cy, bw, bh = row[:4]
+            x1, x2 = np.clip((np.array([cx-bw/2, cx+bw/2])-px)/sx, 0, w)
+            y1, y2 = np.clip((np.array([cy-bh/2, cy+bh/2])-py)/sy, 0, h)
+            if x2-x1 >= 1 and y2-y1 >= 1:
+                if is_ego_vehicle(name, x1, y1, x2, y2, w, h):
+                    if score > ego_score:
+                        ego_box = int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2))
+                        ego_score = score
+                    continue
+                boxes.append([int(x1), int(y1), int(x2-x1), int(y2-y1)])
+                confidences.append(float(score))
+        for i in np.asarray(cv2.dnn.NMSBoxes(boxes, confidences, .35, .45)).flatten():
+            box = tuple(boxes[i])
+            found.append(Detection(name, confidences[i], box, focal*height/box[3]))
+    return found, ego_box
+
+
+def detections(raw, transform, size, fov=75):
+    objects, _ = _decode_objects(raw, transform, size, fov)
+    return objects
+
+
+class Model:
+    def __init__(self, path, cpu):
+        self.path = str(path)
+        self.options = ort.SessionOptions()
+        self.options.enable_mem_pattern = False
+        self.options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.options.intra_op_num_threads = 4
+        providers = ["CPUExecutionProvider"]
+        if not cpu and "DmlExecutionProvider" in ort.get_available_providers():
+            providers.insert(0, "DmlExecutionProvider")
+        try:
+            self.open(providers)
+        except Exception as exc:
+            if len(providers) == 1:
+                raise
+            warnings.warn(f"DirectML initialization: {exc}")
+            self.open(["CPUExecutionProvider"])
+
+    def open(self, providers):
+        self.session = ort.InferenceSession(self.path, self.options, providers=providers)
+        self.input = self.session.get_inputs()[0].name
+
+    @property
+    def provider(self):
+        return "DirectML" if "DmlExecutionProvider" in self.session.get_providers() else "CPU"
+
+    def run(self, tensor, outputs=None):
+        try:
+            return self.session.run(outputs, {self.input: tensor})
+        except Exception as exc:
+            if self.provider == "CPU":
+                raise
+            warnings.warn(f"DirectML inference: {exc}")
+            self.open(["CPUExecutionProvider"])
+            return self.session.run(outputs, {self.input: tensor})
+
+
+@dataclass
+class Scene:
+    drivable_area: np.ndarray
+    lane_lines: np.ndarray
+    lane: Lane | None
+    objects: list
+    provider: str
+    milliseconds: float
+
+
+class Perception:
+    def __init__(self, directory, cpu=False, fov=75):
+        self.segment = Model(Path(directory) / "twinlitenet.onnx", cpu)
+        self.detect = Model(Path(directory) / "yolov8n.onnx", cpu)
+        self.fov = fov
+
+    def analyze(self, frame):
+        size = frame.shape[1::-1]
+        seg = blob(frame, (640, 360))
+        det, transform = letterbox(frame)
+        start = perf_counter()
+        da, ll = self.segment.run(seg, ["da", "ll"])
+        raw, = self.detect.run(det)
+        ms = 1000 * (perf_counter()-start)
+        road, lines = mask(da, size, road=True), mask(ll, size)
+        objects, ego_box = _decode_objects(raw, transform, size, self.fov)
+        provider = "/".join(dict.fromkeys((self.segment.provider, self.detect.provider)))
+        return Scene(road, lines, lane_geometry(road, lines, ego_box),
+                     objects, provider, ms)
+
+
+def overlay(frame, scene, status=""):
+    out = frame.copy()
+    road = scene.drivable_area.astype(bool)
+    out[road] = out[road]*.65 + np.array([0, 255, 0])*.35
+    out[scene.lane_lines.astype(bool)] = (0, 230, 255)
+    text = f"{scene.provider}  {scene.milliseconds:.1f} ms"
+    if scene.lane:
+        h, w = frame.shape[:2]
+        cv2.arrowedLine(out, (w//2, int(.9*h)), scene.lane.center, (255, 160, 0), 3)
+    else:
+        text += "   lane unavailable"
+    for obj in scene.objects:
+        x, y, w, h = obj.box
+        cv2.rectangle(out, (x, y), (x+w, y+h), (255, 110, 30), 2)
+        cv2.putText(out, f"{obj.name} ~{obj.distance:.0f}m", (x, max(15, y-3)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 255, 255), 1)
+    rows = [text, status] if status else [text]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    width = max(cv2.getTextSize(row, font, .7, 2)[0][0] for row in rows)
+    panel = out[:len(rows)*27+9, :width+20]
+    cv2.addWeighted(panel, .28, panel, 0, 8, dst=panel)
+    for i, row in enumerate(rows):
+        cv2.putText(out, row, (10, 27+i*27), font, .7, (255,255,255), 2, cv2.LINE_AA)
+    return out

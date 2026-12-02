@@ -1,0 +1,58 @@
+import json
+from pathlib import Path
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.json"
+
+
+def pixels(roi, shape):
+    h, w = shape[:2]
+    x, y, width, height = roi
+    left, top = int(x*w), int(y*h)
+    return left, top, max(1, round((x+width)*w)-left), max(1, round((y+height)*h)-top)
+
+
+def load_config(path=DEFAULT_CONFIG):
+    with open(path, encoding="utf-8-sig") as file:
+        config = json.load(file)
+    # Normalize file coordinates once. Existing profiles used xywh.
+    fmt = config.pop("roi_format", "xywh")
+    if fmt not in ("xyxy", "xywh"):
+        raise ValueError(f"Unknown ROI format: {fmt}")
+    for section, key in [(config,k) for k in ("minimap_roi", "health_bar_roi", "fuel_bar_roi", "speed_roi")] + [(config["hud"],"pump_roi")]:
+        roi = section[key]
+        if fmt == "xyxy":
+            x, y, right, bottom = roi
+            section[key] = roi = [x, y, right-x, bottom-y]
+        x, y, width, height = roi
+        if not (0 <= x < x+width <= 1 and 0 <= y < y+height <= 1):
+            raise ValueError(f"Invalid normalized ROI: {roi}")
+    for x, y in [*config["ui_clicks"].values(), config["hud"]["map_center"]]:
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            raise ValueError("Invalid normalized point")
+    d = config["driving"]
+    if not (0 < d["urgent_fuel"] <= d["fuel_threshold"] < d["full_fuel"] <= 1
+            and 0 < d["repair_threshold"] <= 1 and 0 < d["max_speed"] <= 400):
+        raise ValueError("Invalid driving thresholds")
+    for value in config["timing"].values():
+        if not value > 0:
+            raise ValueError("Timings must be positive")
+    for key, default in (("menu_step_delay", .4), ("empty_order_retry", 2.), ("down_interval", .03)):
+        config["timing"].setdefault(key, default)
+    hud = config["hud"]
+    for key in ("health_arc_span", "fuel_arc_span"):
+        span = hud.get(key)
+        if span is not None and not (len(span) == 2 and 0 <= span[0] < span[1] <= 1):
+            raise ValueError(f"Invalid vertical arc range: {key}")
+    if not (0 < hud["arrival_radius"] < hud["near_radius"] <= 1
+            and 0 < d["reverse_limit"] < 10 and 0 < d["reverse_seconds"] <= 1.2):
+        raise ValueError("Invalid navigation or reverse limits")
+    for key in ("health_hsv", "fuel_hsv", "route_hsv", "marker_hsv", "pump_hsv", "order_text_hsv"):
+        lo, hi = hud[key]
+        if len(lo) != 3 or len(hi) != 3 or not all(0 <= a <= b <= limit for a,b,limit in zip(lo,hi,(179,255,255))):
+            raise ValueError(f"Invalid HSV range: {key}")
+    width, height = hud["order_text_size"]
+    for key in hud["order_rows"]:
+        x,y = config["ui_clicks"][key]
+        if not (0 <= x-width/2 < x+width/2 <= 1 and 0 <= y-height/2 < y+height/2 <= 1):
+            raise ValueError(f"Order row outside frame: {key}")
+    return config

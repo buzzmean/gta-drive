@@ -1,0 +1,282 @@
+import ctypes
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from threading import Event, Lock, Thread
+from time import monotonic
+
+from .speedometer import SPEED_HOLD_SECONDS
+
+RELEASED = frozenset()
+SCAN_CODES = {"w": 0x11, "a": 0x1E, "s": 0x1F, "reverse": 0x1F, "d": 0x20,
+              "enter": 0x1C, "esc": 0x01, "down": 0x50}
+BRAKE_READING_TTL = .15
+MIN_BRAKE_SPEED = 10
+STEER_DEAD_ZONE = .08
+
+
+class BrakeGuard:
+    def __init__(self):
+        self.started = None
+        self.lowest = None
+        self.blocked_until = float("-inf")
+
+    def pressed(self, now, speed):
+        self.started = now
+        self.lowest = speed
+
+    def released(self):
+        self.started = self.lowest = None
+
+    def observe(self, reading, previous, captured, now):
+        if self.started is None or captured < self.started or reading is None:
+            return
+        if reading == previous or reading > self.lowest + 2:
+            self.blocked_until = now + 1.5
+        self.lowest = min(self.lowest, reading)
+
+    def allowed(self, now):
+        if self.started is not None and now >= self.started + 1.2:
+            self.blocked_until = max(self.blocked_until, now + .25)
+        return now >= self.blocked_until
+
+
+class ScanKeyboard:
+    def send(self, key, down):
+        from pynput._util.win32 import INPUT, KEYBDINPUT, SendInput
+        event = INPUT(type=INPUT.KEYBOARD)
+        event.value.ki.wScan = SCAN_CODES[key]
+        event.value.ki.dwFlags = KEYBDINPUT.SCANCODE | (0 if down else KEYBDINPUT.KEYUP)
+        if key == "down":
+            event.value.ki.dwFlags |= KEYBDINPUT.EXTENDEDKEY
+        if SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
+            raise OSError(f"SendInput failed for {key} ({'down' if down else 'up'})")
+
+
+def keys_for(speed, target, steering, elapsed, *, lane_offset=None, fresh=True):
+    keys = set()
+    offset = abs(lane_offset) if lane_offset is not None else 0.
+    if offset >= STEER_DEAD_ZONE and steering != 0 and speed != 0:
+        if offset <= .35:
+            steer_duty = .175 + .275 * (offset - STEER_DEAD_ZONE) / (.35 - STEER_DEAD_ZONE)
+        else:
+            steer_duty = min(.65, .45 + .20 * (offset - .35) / .65)
+        if elapsed % .200 < .200 * steer_duty:
+            keys.add("d" if steering > 0 else "a")
+    if speed is None:
+        return keys
+    if target <= 0 or speed > target + 10:
+        if fresh and speed >= MIN_BRAKE_SPEED:
+            keys.add("s")
+        return keys
+    error = target-speed
+    if error > 5:
+        max_pulse = .080 if speed == 0 else .065
+        pulse = min(max_pulse, .030 + .001 * max(0., error - 6))
+        if elapsed % .275 < pulse:
+            keys.add("w")
+    return keys
+
+
+@dataclass(frozen=True)
+class Sample:
+    captured: float
+    speed: int | None
+    last_valid: float
+    target: float
+    steering: float
+    lane: float | None
+    reason: str
+    lane_missing_since: float | None = None
+    da_ratio: float | None = None
+    taxi_state: str = ""
+    health: float | None = None
+    fuel: float | None = None
+    gps_angle: float | None = None
+    backend: str = "SendInput"
+    reverse_until: float = 0.
+    reverse_limit: float = 5.
+
+    def current_speed(self, now):
+        return self.speed if now <= self.last_valid + SPEED_HOLD_SECONDS else None
+
+
+def drive_decision(sample, now, epoch, analog=False):
+    speed = sample.current_speed(now)
+    elapsed = now - epoch
+    if sample.captured < epoch:
+        return RELEASED, "waiting_frame" if elapsed <= SPEED_HOLD_SECONDS else "frame_timeout"
+    if now > sample.captured + .6:
+        return RELEASED, "frame_timeout"
+    if (sample.reason == "lane_lost" and sample.lane_missing_since is not None
+            and now <= sample.lane_missing_since + .5):
+        return RELEASED, "lane_grace"
+    fresh = sample.last_valid == sample.captured and now <= sample.captured + BRAKE_READING_TTL
+    if sample.reason in ("stuck_reverse", "uturn_reverse"):
+        if fresh and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
+            return {"reverse", "d" if sample.steering > 0 else "a"}, sample.reason
+        return RELEASED, "recovery_stop"
+    pulse_time = elapsed if not analog or sample.reason == "uturn_forward" else 0.
+    keys = keys_for(speed, sample.target, sample.steering, pulse_time,
+                    lane_offset=sample.steering if sample.taxi_state else sample.lane, fresh=fresh)
+    if sample.reason == "uturn_forward" and speed is not None:
+        keys.add("d" if sample.steering > 0 else "a")
+    if speed is None:
+        if sample.last_valid == float("-inf") and elapsed <= SPEED_HOLD_SECONDS:
+            return keys, "waiting_ocr"
+        return keys, "ocr_timeout"
+    if sample.target <= 0:
+        return keys, sample.reason
+    if "s" in keys:
+        action = "overspeed"
+    elif speed > sample.target:
+        action = "coast"
+    elif speed == sample.target:
+        action = "at_target"
+    elif speed >= sample.target - 5:
+        action = "coast"
+    elif "w" in keys:
+        action = "launch" if speed == 0 else "throttle"
+    else:
+        action = "pwm_off"
+    return keys, f"{sample.reason}/{action}"
+
+
+class Control(AbstractContextManager):
+    gamepad = None
+
+    def __init__(self, report, *, prefer_gamepad=False):
+        from .game_input import open_gamepad
+        from pynput import keyboard
+        self.keyboard = keyboard
+        self.device = ScanKeyboard()
+        self.gamepad = open_gamepad() if prefer_gamepad else None
+        self.report = report
+        self.lock = Lock()
+        self.done = Event()
+        self.active = self.emergency = False
+        self.sample = Sample(float("-inf"), None, float("-inf"), 0, 0, None, "waiting_frame")
+        self.epoch = 0.
+        self.held = set()
+        self.brake_reading = None
+        self.brake_guard = BrakeGuard()
+        self.brake_stamp = float("-inf")
+        self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
+        self.worker = Thread(target=self.loop, daemon=True)
+
+    def apply(self, keys):
+        if self.gamepad is not None:
+            speed = self.sample.speed or 0
+            gas = min(.85, max(.10, (self.sample.target-speed)/55)) if "w" in keys else 0.
+            brake = min(1., max(.18, (speed-self.sample.target)/30)) if "s" in keys else 0.
+            if "reverse" in keys:
+                brake = .32
+            steer = self.sample.steering if keys & {"a", "d"} else 0.
+            try:
+                self.gamepad.write(gas, brake, steer)
+            except (OSError, RuntimeError) as exc:
+                print(f"Xbox disconnected ({exc}); switching to SendInput.", flush=True)
+                self.gamepad = None
+                self.held.clear()
+                self.brake_guard.released()
+                return
+            if "s" in keys-self.held:
+                self.brake_guard.pressed(monotonic(), self.brake_reading)
+            if "s" in self.held-keys:
+                self.brake_guard.released()
+            self.held = set(keys)
+            return
+        for k in self.held-keys:
+            self.device.send(k, False)
+            self.held.remove(k)
+            if k == "s":
+                self.brake_guard.released()
+        for k in keys-self.held:
+            self.device.send(k, True)
+            self.held.add(k)
+            if k == "s":
+                self.brake_guard.pressed(monotonic(), self.brake_reading)
+
+    def brake_allowed(self, now):
+        return (self.brake_reading is not None and self.brake_reading >= MIN_BRAKE_SPEED
+                and self.brake_guard.allowed(now)
+                and now <= self.brake_stamp + BRAKE_READING_TTL)
+
+    def observe_speed(self, reading, captured):
+        # Revoke S before running the slower scene inference for this frame.
+        with self.lock:
+            now = monotonic()
+            self.brake_guard.observe(reading, self.brake_reading, captured, now)
+            self.brake_reading, self.brake_stamp = reading, captured
+            if "s" in self.held and not self.brake_allowed(now):
+                self.apply(self.held - {"s"})
+            if "reverse" in self.held and (reading is None or reading >= self.sample.reverse_limit):
+                self.apply(RELEASED)
+
+    def press(self, key):
+        if key == self.keyboard.Key.f10:
+            with self.lock:
+                if not self.emergency:
+                    self.emergency = True
+                    self.active = False
+                    self.epoch = monotonic()
+                    self.apply({"s"} if self.brake_allowed(self.epoch) else RELEASED)
+
+    def release(self, key):
+        if key == self.keyboard.Key.f8:
+            with self.lock:
+                if not self.emergency:
+                    self.active = not self.active
+                    self.epoch = monotonic()
+                    self.apply(RELEASED)
+                    print("ACTIVE" if self.active else "PAUSED", flush=True)
+
+    def submit(self, sample):
+        with self.lock:
+            self.sample = sample
+
+    def loop(self):
+        next_report = 0.
+        try:
+            while not self.done.wait(.008):
+                report = None
+                with self.lock:
+                    now = monotonic()
+                    sample = self.sample
+                    speed = sample.current_speed(now)
+                    if self.emergency:
+                        confirmed = self.brake_reading == 0 and self.brake_stamp >= self.epoch
+                        self.apply({"s"} if self.brake_allowed(now) else RELEASED)
+                        if confirmed:
+                            self.done.set()
+                    elif self.active:
+                        keys, reason = drive_decision(sample, now, self.epoch, analog=self.gamepad is not None)
+                        if "reverse" in keys and (self.brake_reading is None or
+                                self.brake_reading >= sample.reverse_limit or now > self.brake_stamp + BRAKE_READING_TTL):
+                            keys, reason = RELEASED, "recovery_stop"
+                        if "s" in keys and (not self.brake_allowed(now) or
+                                (sample.target > 0 and self.brake_reading <= sample.target + 10)):
+                            keys, reason = keys - {"s"}, "coast"
+                        self.apply(keys)
+                        if now >= next_report:
+                            report = (sample, speed, self.held.copy(), reason)
+                            next_report = now + 1/3
+                    else:
+                        self.apply(RELEASED)
+                if report:
+                    self.report(*report)
+        finally:
+            self.done.set()
+            with self.lock:
+                self.apply(RELEASED)
+
+    def __enter__(self):
+        self.listener.start()
+        self.listener.wait()
+        self.worker.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.done.set()
+        self.listener.stop()
+        self.worker.join()
+        self.listener.join()

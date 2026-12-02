@@ -1,0 +1,266 @@
+import ctypes
+from dataclasses import replace
+from threading import Event, Lock
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+
+from src.ai_perception import Detection, Lane, Scene
+from src.control import BrakeGuard, Control, Sample, ScanKeyboard, drive_decision
+from src.main_drive import plan, report_control
+from src.speedometer import SpeedHistory
+
+
+def test_ocr_grace_uses_last_good_frame():
+    speeds = SpeedHistory()
+    assert speeds.update(20, 10.) == 20
+    for t in (10.1, 10.4, 10.8):
+        speed = speeds.update(None, t)
+        assert speed == 20 and speeds.last_valid == 10.
+        cmd = Sample(t, speed, speeds.last_valid, 45, 0, 0, "follow_lane")
+        assert "s" not in drive_decision(cmd, t, 9.)[0]
+    assert drive_decision(cmd, 10.801, 9.) == (set(), "ocr_timeout")
+    assert speeds.update(None, 10.801) is None
+    assert speeds.update(0, 10.9) == 0
+
+
+def test_lane_grace_releases_all_then_brakes():
+    cmd = Sample(10., 35, 10., 0, 0, None, "lane_lost", 10.)
+    assert drive_decision(cmd, 10., 9.) == (set(), "lane_grace")
+    assert drive_decision(cmd, 10.5, 9.) == (set(), "lane_grace")
+    assert drive_decision(replace(cmd, captured=10.501, last_valid=10.501), 10.501, 9.) == ({"s"}, "lane_lost")
+    assert drive_decision(replace(cmd, reason="obstacle_stop"), 10., 9.)[0] == {"s"}
+    assert drive_decision(replace(cmd, target=45, reason="follow_lane"), 10.32, 9.)[1] != "lane_grace"
+
+
+def test_launch_requires_clear_path_and_finish_stays_stopped():
+    mask = np.zeros((100, 200), np.uint8)
+    scene = Scene(mask, mask, Lane((100, 60), 0, 0), [], "CPU", 0)
+    def decide(speed, match=None):
+        target, steer, reason = plan(scene, 45, match, speed)
+        return drive_decision(Sample(10., speed, 10., target, steer, 0, reason), 10., 10.)
+    assert decide(0) == ({"w"}, "follow_lane/launch")
+    finish = Mock(finishing=True, arrived=True)
+    assert decide(2, finish) == (set(), "route_finish")
+    assert decide(0, finish) == (set(), "route_finish")
+    scene.objects.append(Detection("car", .9, (80, 60, 40, 20), 8))
+    assert decide(0) == (set(), "obstacle_stop")
+
+
+def test_emergency_waits_for_confirmed_zero(monkeypatch):
+    control = Control.__new__(Control)
+    control.lock, control.done = Lock(), Event()
+    control.device, control.keyboard = Mock(), Mock()
+    control.sample = Sample(9.9, 0, 9.8, 40., 0, 0, "follow_lane")
+    control.held = {"w"}
+    control.active, control.emergency = True, False
+    monkeypatch.setattr("src.control.monotonic", lambda: 10.)
+    control.brake_guard, control.brake_reading = BrakeGuard(), None
+    control.observe_speed(10, 9.99)
+    control.press(control.keyboard.Key.f10)
+    assert control.emergency and not control.active and control.held == {"s"}
+    ticks = 0
+    def tick(delay):
+        nonlocal ticks
+        if control.done.is_set():
+            return True
+        ticks += 1
+        if ticks == 2:
+            control.observe_speed(0, 10.)
+        assert ticks <= 2
+        return False
+    monkeypatch.setattr(control.done, "wait", tick)
+    control.loop()
+    assert ticks == 2 and control.done.is_set() and not control.held
+    assert [c.args for c in control.device.send.call_args_list] == [
+        ("w", False), ("s", True), ("s", False)]
+
+
+@pytest.mark.parametrize("key,scan", [("w", 0x11), ("a", 0x1e), ("d", 0x20), ("s", 0x1f)])
+def test_sendinput_scan_packets(key, scan):
+    from pynput._util import win32
+    packets = []
+    def record(count, pointer, size):
+        event = ctypes.cast(pointer, ctypes.POINTER(win32.INPUT)).contents
+        assert count == 1 and size == ctypes.sizeof(win32.INPUT)
+        packets.append((event.type, event.value.ki.wVk, event.value.ki.wScan, event.value.ki.dwFlags))
+        return 1
+    with patch.object(win32, "SendInput", record):
+        device = ScanKeyboard()
+        device.send(key, True)
+        device.send(key, False)
+    assert packets == [(1, 0, scan, 0x08), (1, 0, scan, 0x0a)]
+
+
+def test_telemetry_shows_held_speed_and_actual_keys(capsys):
+    sample = Sample(1.2, 30, 1., 40., -.2, -.15, "follow_lane", da_ratio=.423)
+    report_control(sample, 30, {"w", "a"}, "follow_lane/throttle")
+    assert capsys.readouterr().out.strip() == "spd=30~ tgt=40.0 lane=-0.15 da=42% keys=W+A reason=follow_lane/throttle"
+
+@pytest.mark.parametrize("reading", [0, 1, 9, None])
+def test_new_ocr_revokes_s_even_during_scene_inference(monkeypatch, reading):
+    ctl = Control.__new__(Control)
+    ctl.lock, ctl.device, ctl.keyboard = Lock(), Mock(), Mock()
+    ctl.active, ctl.emergency, ctl.held = True, False, {"s"}
+    ctl.brake_guard, ctl.brake_reading = BrakeGuard(), 12
+    ctl.brake_guard.pressed(9.99, 12)
+    monkeypatch.setattr("src.control.monotonic", lambda: 10.)
+    ctl.observe_speed(reading, 10.)
+    ctl.press(ctl.keyboard.Key.f10)
+    assert not ctl.held
+    ctl.device.send.assert_called_once_with("s", False)
+
+
+@pytest.mark.parametrize("speed,stamp,now,expected", [
+    (49, 10., 10., set()), (50, 10., 10., set()), (51, 10., 10., {"s"}),
+    (51, 9.99, 10., set()), (51, 10., 10.16, set()), (None, 9., 10., set()),
+])
+def test_overspeed_braking_requires_fresh_reading(speed, stamp, now, expected):
+    sample = Sample(10., speed, stamp, 40., 0, 0, "follow_lane")
+    assert drive_decision(sample, now, 9.)[0] == expected
+
+
+@pytest.mark.parametrize("offset", [-.20, -.079, 0, .079, .20])
+def test_straight_cruise_and_dead_zone(offset):
+    mask = np.zeros((100, 200), np.uint8)
+    scene = Scene(mask, mask, Lane((100, 60), offset, .8), [], "CPU", 0)
+    target, steer, _ = plan(scene, 60., None, 45)
+    assert target == 60.
+    if abs(offset) < .08:
+        assert steer == 0.
+
+
+def test_traffic_signal_controls_braking():
+    mask = np.zeros((100, 200), np.uint8)
+    obj = Detection("traffic light", .9, (95, 10, 10, 24), 20)
+    scene = Scene(mask, mask, Lane((100, 60), 0, 0), [obj], "CPU", 0)
+    frame = np.zeros((100, 200, 3), np.uint8)
+    for color, expected in [((0, 0, 255), {"s"}), ((0, 255, 0), {"w"})]:
+        frame[12:17, 97:102] = color
+        target, steer, reason = plan(scene, 45, None, 20, frame)
+        assert drive_decision(Sample(10., 20, 10., target, steer, 0, reason), 10., 10.)[0] == expected
+
+@pytest.mark.parametrize("reading", [30, 33], ids=["flat", "rising"])
+def test_s_unlock_requires_full_cooldown_after_suspected_reverse(monkeypatch, reading):
+    ctl = Control.__new__(Control)
+    ctl.lock, ctl.device, ctl.held = Lock(), Mock(), set()
+    ctl.brake_guard, ctl.brake_reading = BrakeGuard(), None
+    clock = [10.]
+    monkeypatch.setattr("src.control.monotonic", lambda: clock[0])
+    ctl.observe_speed(30, 10.)
+    ctl.apply({"s"})
+    clock[0] = 10.1
+    ctl.observe_speed(reading, clock[0])
+    assert ctl.held == set()
+    ctl.device.send.assert_called_with("s", False)
+    for t, allowed in [(11.59, False), (11.60, True)]:
+        clock[0] = t
+        ctl.observe_speed(30, t)
+        assert ctl.brake_allowed(t) is allowed
+
+
+def test_emergency_caps_continuous_braking_even_with_fresh_decreasing_ocr(monkeypatch):
+    ctl = Control.__new__(Control)
+    ctl.lock, ctl.device, ctl.held, ctl.done = Lock(), Mock(), set(), Event()
+    ctl.brake_guard, ctl.brake_reading = BrakeGuard(), None
+    ctl.emergency, ctl.active, ctl.epoch = True, False, 10.
+    ctl.sample = Sample(10., 50, 10., 0, 0, None, "emergency")
+    clock = [10.]
+    monkeypatch.setattr("src.control.monotonic", lambda: clock[0])
+    events = []
+    ctl.device.send.side_effect = lambda key, down: events.append((clock[0], key, down))
+    times = iter([10+i/10 for i in range(13)] + [11.33, 11.449, 11.451])
+    def tick(delay):
+        now = next(times, None)
+        if now is None:
+            return True
+        clock[0] = now
+        ctl.observe_speed(tick.speed, now)
+        tick.speed -= 1
+        return False
+    tick.speed = 80
+    monkeypatch.setattr(ctl.done, "wait", tick)
+    ctl.loop()
+    assert events == [(10., "s", True), (11.2, "s", False),
+                      (11.451, "s", True), (11.451, "s", False)]
+
+
+@pytest.mark.parametrize("offset,width", [(.079, 0), (.08, 35), (.215, 62), (.35, 90), (1., 130)])
+@pytest.mark.parametrize("sign,key", [(-1, "a"), (1, "d")])
+def test_steering_pulse_width_depends_on_lane_offset(offset, width, sign, key):
+    # Strong heading correction should not change pulse length at a fixed offset.
+    sample = Sample(0., 40, 0., 40, sign*.9, sign*offset, "follow_lane")
+    for start in [0., .2]:
+        on = []
+        for ms in range(200):
+            t = start + (ms+.5)/1000
+            keys, _ = drive_decision(replace(sample, captured=t, last_valid=t), t, 0.)
+            on.append(key in keys)
+        assert abs(sum(on)-width) <= 1
+        assert on == sorted(on, reverse=True)
+
+def test_single_digit_ocr_outlier_cannot_trigger_throttle():
+    speeds = SpeedHistory()
+    assert speeds.update(73, 1.) == 73
+    held = speeds.update(6, 1.1)
+    assert held == 73 and speeds.last_valid == 1.
+    sample = Sample(1.1, held, speeds.last_valid, 70., .35, .35, "follow_lane")
+    assert drive_decision(sample, 1.1, 1.1) == ({"d"}, "follow_lane/coast")
+    assert speeds.update(74, 1.2) == 74 and speeds.last_valid == 1.2
+
+
+@pytest.mark.parametrize("values,expected", [
+    ([91, 37, 38, 92, 91], [91, 91, 91, 92, 91]),
+    ([73, 6, None, 7], [73, 73, 73, 73]),
+    ([73, 6, 7, 8], [73, 73, 73, 7]),
+    ([30, 95, 96, 97], [30, 30, 30, 96]),
+    ([60, 62, 64, 66, 68, 70], [60, 61, 62, 63, 64, 66]),
+])
+def test_ocr_jump_confirmation(values, expected):
+    history = SpeedHistory()
+    assert [history.update(v, i/10) for i, v in enumerate(values)] == expected
+
+
+def test_ocr_jump_after_half_second_is_accepted():
+    history = SpeedHistory()
+    history.update(73, 1.)
+    assert history.update(6, 1.5) == 6
+
+
+@pytest.mark.parametrize("speed,keys,action", [
+    (44, {"d", "w"}, "throttle"), (45, {"d"}, "coast"),
+    (55, {"d"}, "coast"), (65, {"d", "s"}, "overspeed"),
+])
+def test_steering_survives_each_longitudinal_mode(speed, keys, action):
+    sample = Sample(1., speed, 1., 50., .35, .35, "follow_lane")
+    assert drive_decision(sample, 1.02, 1.) == (keys, "follow_lane/" + action)
+    assert "d" not in drive_decision(sample, 1.12, 1.)[0]
+
+
+def test_actuator_brake_veto_preserves_steering(monkeypatch):
+    ctl = Control.__new__(Control)
+    ctl.lock, ctl.device, ctl.done = Lock(), Mock(), Event()
+    ctl.held, ctl.active, ctl.emergency, ctl.epoch = {"s", "d"}, True, False, 1.
+    ctl.brake_guard, ctl.brake_reading = BrakeGuard(), 75
+    ctl.brake_guard.pressed(1., 75)
+    ctl.sample = Sample(1., 75, 1., 50., .35, .35, "follow_lane")
+    ctl.report = Mock()
+    monkeypatch.setattr("src.control.monotonic", lambda: 1.02)
+    ctl.observe_speed(None, 1.02)
+    assert ctl.held == {"d"}
+    ticks = iter([False, True])
+    monkeypatch.setattr(ctl.done, "wait", lambda delay: next(ticks))
+    ctl.loop()
+    ctl.report.assert_called_once_with(ctl.sample, 75, {"d"}, "coast")
+
+def test_two_dropped_digits_do_not_reopen_hypercar_throttle():
+    history = SpeedHistory()
+    for i, reading in enumerate([91, 37, 38, 92, 91]):
+        captured = 1 + .05*i
+        speed = history.update(reading, captured)
+        assert speed >= 91
+        if i in (1, 2):
+            assert history.last_valid == 1
+        sample = Sample(captured, speed, history.last_valid, 95., 0, 0, "follow_lane")
+        assert "w" not in drive_decision(sample, captured, captured)[0]

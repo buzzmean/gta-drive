@@ -1,3 +1,4 @@
+from .corridor import Corridor, evaluate
 import argparse
 from contextlib import ExitStack
 from copy import copy
@@ -13,11 +14,11 @@ from .telemetry import TickLog
 from .route_follower import RouteFollower
 from .speedometer import SpeedHistory, Speedometer
 from .config import DEFAULT_CONFIG, load_config, pixels
-from .game_input import GameActions, ActionCancelled
+from .game_input import InputWorker, MOUSE_TURNS
 from .hud_perception import HUDPerception
 from .order_receipt import ScreenReceipts
 from .planner import TaxiPlanner, plan, red_signal
-from .taxi_fsm import TaxiFSM, State
+from .taxi_fsm import Intent, TaxiFSM, State
 
 
 def report_control(sample, speed, keys, reason):
@@ -69,6 +70,8 @@ def main(argv=None):
     ai = Perception(args.models, args.cpu, args.fov)
     route, roi = RouteFollower.load(args.route) if args.route else (None, None)
     if taxi:
+        ai.camera_mode = cfg["camera"]["mode"]
+        ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
         taxi_hud = HUDPerception(cfg)
         mission = TaxiFSM(cfg)
         receipts = ScreenReceipts(cfg["order_receipts"], hud.ocr) if cfg.get("order_receipts") else None
@@ -81,6 +84,8 @@ def main(argv=None):
         previous_view = None
         if preview:
             control = None
+            if taxi:
+                trace = stack.enter_context(TickLog(args.tick_log))
             window = "GTA AI preview"
             create_preview_window(window)
             cv2.resizeWindow(window, 800, 450)
@@ -91,8 +96,9 @@ def main(argv=None):
             control = stack.enter_context(Control(report_control, prefer_gamepad=taxi))
             control.trace = trace
             if taxi:
-                actions = GameActions(lambda: control.active and not control.emergency
-                                      and control.epoch == previous_epoch, cfg)
+                worker = InputWorker(control, cfg)
+                stack.callback(worker.close)
+                pending = None
                 origin = capture.region["left"], capture.region["top"]
             print("PAUSED. F8 toggles driving. F10 brakes until stopped.", flush=True)
         while control is None or not control.done.is_set():
@@ -101,7 +107,7 @@ def main(argv=None):
             if frame is None:
                 break
             frame_id += 1
-            if not preview and control.active and not control.emergency and (not taxi or mission.on_delivery_leg or mission.phase == "UTURN"):
+            if not preview and control.active and not control.emergency and (not taxi or (pending is None and (mission.state == State.CALIBRATE or mission.on_delivery_leg or mission.phase == "UTURN"))):
                 h, w = frame.shape[:2]
                 view = cv2.resize(frame[h//3:3*h//4, w//5:4*w//5], (96, 48))
                 if previous_view is not None and cv2.norm(view, previous_view, cv2.NORM_INF) == 0:
@@ -118,6 +124,8 @@ def main(argv=None):
             if control and control.emergency:
                 if taxi:
                     mission.stopped = True
+                    mission.control_ready = False
+                    worker.cancelled.set()
                 control.submit(Sample(captured, speed, speeds.last_valid, 0, 0, None, "emergency"))
                 continue
             scene = ai.analyze(frame)
@@ -131,6 +139,15 @@ def main(argv=None):
             if preview:
                 status = [f"speed {speed if speed is not None else '?'} km/h"]
                 if taxi:
+                    view_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
+                    guard = mission.camera_guard(scene.camera_issue, view_time, scene.lane.lane_offset if scene.lane else None)
+                    if guard:
+                        status.append(guard.motion)
+                        sample = Sample(captured, speed, speeds.last_valid, 0, 0, None, guard.motion,
+                                        frame_id=frame_id, model_time=model_time)
+                        trace.emit(sample, "desired", adapter="dry-run", action=guard.action, applied=[],
+                                   camera_misaligned=scene.camera_misaligned, camera_phase=mission.camera_phase,
+                                   attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now)
                     for label, value in (("hp", instruments.health), ("fuel", instruments.fuel)):
                         status.append(f"{label} {value:.0%}" if value is not None else f"{label} ?")
                     gps = instruments.nav.gps_angle
@@ -152,34 +169,83 @@ def main(argv=None):
                 if cv2.waitKey(1) & 255 in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                     break
             elif taxi:
+                turning = pending is not None and pending[0] in MOUSE_TURNS
+                completed = worker.poll()
+                if completed is not None:
+                    action, snapshot, issued, epoch = pending
+                    pending = None
+                    trace.emit(issued, "input_applied" if completed else "input_cancelled", action=action)
+                    if not completed:
+                        mission = snapshot
+                        if mission.state == State.TAKE_ORDER:
+                            mission.phase_to("confirm", mission_time)
+                        mission.invalidate()
+                        planner.reset()
+                    if epoch != control.epoch:
+                        mission.reset_camera()
                 if not control.active or captured < control.epoch:
                     previous_time = None
                     planner.reset()
                     continue
                 if control.epoch != previous_epoch:
+                    mission.invalidate()
+                    mission.begin_camera_check()
                     previous_time = None
                     planner.reset()
                 previous_epoch = control.epoch
                 if previous_time is not None:
-                    mission_time += captured-previous_time
+                    if pending is None and completed is None:
+                        mission_time += captured-previous_time
+                    if captured-previous_time > .6:
+                        mission.invalidate()
+                        worker.cancelled.set()
+                        mission.camera_observation_gap(mission_time)
                 previous_time = captured
                 blocked = scene.lane is None or any(
                     obj.distance <= cfg["driving"]["stop_distance_m"] and obj.name != "traffic light"
                     for obj in scene.objects)
+                event = None
+                if (receipts and pending is None and completed is None and monotonic()-captured <= .6
+                        and mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF)):
+                    event = receipts.read(frame, mission, mission_time, stopped=reading is not None and reading <= 1)
                 if monotonic()-captured > .6:
+                    worker.cancelled.set()
+                    mission.invalidate()
+                    mission.camera_observation_gap(mission_time)
                     sample = Sample(captured, speed, speeds.last_valid, 0, 0, None, "frame_timeout",
                                     frame_id=frame_id, model_time=model_time)
                     trace.emit(sample, "desired", reason="frame_timeout", target=0, steer=0,
-                               state=mission.state.value, phase=mission.phase,
+                               state=mission.state.value, phase=mission.phase, control_ready=False, ready_frames=0,
+                               hp=instruments.health, fuel=instruments.fuel,
                                corridor={"state": "UNKNOWN", "reason": "stale", "candidates": []},
                                speed=speed, estimated=reading is None, nav=vars(instruments.nav))
                     control.submit(sample)
                     continue
-                event = receipts.read(frame, mission, mission_time) if receipts else None
+                worker.valid_until = captured + .6
+                if pending is not None and not turning and (scene.camera_issue or
+                        (mission.state == State.TAKE_ORDER and not mission.stationary_hud(instruments, reading))):
+                    worker.cancelled.set()
+                    mission.invalidate()
+                if mission.on_delivery_leg and speed is None:
+                    mission.invalidate()
                 before = copy(mission)
-                intent = mission.update(instruments, reading, mission_time, access_blocked=blocked,
-                                        on_road=planner.on_road(scene), event=event,
-                                        accepted=not receipts or receipts.accepted(mission.order_id+1))
+                if turning and pending is not None:
+                    if scene.camera_issue is None:
+                        worker.end_turn.set()
+                        mission.camera_good_frames = min(2, mission.camera_good_frames+1)
+                    else:
+                        mission.camera_good_frames = 0
+                if pending is not None or (completed is not None and not turning):
+                    intent = Intent("input_pending")
+                else:
+                    fsm_speed = reading if reading is None or mission.state in (State.CALIBRATE, State.TAKE_ORDER) else speed
+                    intent = mission.update(instruments, fsm_speed, mission_time, access_blocked=blocked,
+                                            on_road=planner.on_road(scene) and any(
+                                                evaluate(scene, d).state == Corridor.CONFIRMED for d in (0,-1,1)),
+                                            event=event, camera_issue=scene.camera_issue,
+                                            input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
+                                            lane_offset=scene.lane.lane_offset if scene.lane else None,
+                                            accepted=receipts is not None and receipts.accepted(mission.order_id+1, mission_time))
                 red = any(obj.name == "traffic light" and obj.distance <= cfg["driving"]["lookahead_m"]
                           and red_signal(frame, obj.box) for obj in scene.objects)
                 motion = planner.decide(scene, instruments, intent, speed, captured, red,
@@ -201,26 +267,26 @@ def main(argv=None):
                            ("held" if speed is not None else "unknown"), estimated=reading is None,
                            nav=vars(instruments.nav), corridor=planner.diagnostics, state=mission.state.value,
                            phase=mission.phase, target=motion.target, steer=motion.steer, reason=motion.reason,
+                           camera_mode=ai.camera_mode, control_ready=mission.control_ready,
+                           ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
+                           lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
+                           camera_good_frames=mission.camera_good_frames,
+                           camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
+                           camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, action=intent.action)
                 control.submit(sample)
                 action = motion.action or intent.action
                 if action:
-                    try:
-                        if action == "close_menu":
-                            latest = capture.read()
-                            if latest is None:
-                                break
-                            check = taxi_hud.read(latest, (), vehicle_hud=False, find_dialog=True)
-                            if not check.dialog_open:
-                                continue
-                        actions.execute(action, frame, origin)
-                        trace.emit(sample, "menu_applied", action=action, order_id=mission.order_id)
-                        # Start the next menu wait after the last physical key-up.
-                        mission.since += monotonic() - captured
-                    except ActionCancelled:
-                        trace.emit(sample, "menu_cancelled", action=action)
+                    if action == "close_menu" and not instruments.dialog_open:
+                        continue
+                    if monotonic()-captured > .6:
                         mission = before
-                        planner.reset()
+                        mission.invalidate()
+                        mission.camera_observation_gap(mission_time)
+                        trace.emit(sample, "input_skipped", action=action, reason="frame_timeout")
+                        continue
+                    worker.start(action, frame, origin, previous_epoch)
+                    pending = action, before, sample, previous_epoch
             else:
                 if scene.lane is not None or not control.active:
                     lane_missing_since = None

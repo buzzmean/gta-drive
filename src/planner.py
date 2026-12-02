@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .corridor import Corridor, evaluate
+from .corridor import Corridor, evaluate, visible_road_rows
 from .control import STEER_DEAD_ZONE
 
 
@@ -98,7 +98,8 @@ class TaxiPlanner:
     def on_road(scene):
         road = scene.drivable_area
         h, w = road.shape
-        front = road[int(.50*h):int(.72*h), int(.38*w):int(.62*w)]
+        far, near = visible_road_rows(scene) if scene.camera_mode == "third_person" else (int(.50*h), int(.72*h))
+        front = road[max(0, far):max(0, near), int(.38*w):int(.62*w)]
         return (scene.lane is not None and abs(scene.lane.lane_offset) <= .55
                 and np.count_nonzero(road) >= .12 * road.size
                 and front.size > 0 and np.count_nonzero(front) >= .30*front.size)
@@ -126,6 +127,10 @@ class TaxiPlanner:
             self.diagnostics.update(state=state, reason=reason)
             return Motion(reason=reason)
 
+        if intent.motion in ("camera_align", "camera_misaligned", "input_pending", "calibrate"):
+            return stop(intent.motion)
+        if scene.camera_misaligned and intent.motion != "stop":
+            return stop("camera_misaligned")
         if intent.motion == "stop" or speed is None:
             return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
         if red:
@@ -164,7 +169,7 @@ class TaxiPlanner:
         if self.progress_unobserved:
             return stop("progress_unobserved")
         if self.choice is not None and self.choice in available and recovery_enabled:
-            if not speed_estimated and speed < 3 and (moving is None or moving < 1):
+            if speed < 3 and (moving is None or moving < 1) and not speed_estimated:
                 if throttle_applied:
                     if self.stall_since is None:
                         self.stall_since = now
@@ -176,7 +181,7 @@ class TaxiPlanner:
                     self.failed.add(self.choice)
                     self.diagnostics["failed"] = sorted(self.failed)
                     return stop("no_progress")
-            else:
+            elif not speed_estimated:
                 self.stall_since = None
                 self.pulses = 0
         available -= self.failed
@@ -190,7 +195,7 @@ class TaxiPlanner:
         fork = (scene.lane is not None and abs(scene.lane.lane_offset) <= .25 and nav.has_route_line
                 and abs(desired) >= .35 and self.branch_ahead(scene.drivable_area, desired))
         route_side = int(np.sign(desired))
-        if fork and route_side in available:
+        if fork and route_side in available and (self.choice == 0 or self.choice not in available):
             available.intersection_update({route_side})
         if self.choice not in available:
             preferred = 0 if 0 in available else min(available, key=lambda d: (abs(d-desired), d))
@@ -224,6 +229,8 @@ class TaxiPlanner:
                 steer = float(np.clip(steer, -.25, .25))
                 severity = abs(scene.lane.lane_offset) if abs(scene.lane.lane_offset) > .35 else 0.
                 target = min(60., self.d["max_speed"])*(1-self.d["turn_slowdown"]*max(severity, .5 if branch else 0))
+        if not nav.has_route_line:
+            target = min(target, self.d["yard_speed"])
         if nav.near_checkpoint:
             target = min(target, self.d["approach_speed"])
         target = min(target, self.d["max_speed"], 14 if speed_estimated else target)

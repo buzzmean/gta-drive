@@ -1,6 +1,8 @@
 """Windows menu actions and optional Xbox output."""
 import ctypes
-from time import sleep
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
 from .control import ScanKeyboard
 
 
@@ -41,6 +43,9 @@ def open_gamepad(factory=None):
     except (ImportError, OSError, RuntimeError, AssertionError, AttributeError) as exc:
         print(f"Xbox unavailable ({exc}); using SendInput.", flush=True)
         return None
+
+
+MOUSE_TURNS = ("camera_coarse", "camera_fine")
 
 
 class ActionCancelled(Exception):
@@ -131,8 +136,23 @@ class GameActions:
         self._send(move)
         self._mouse(0x02, 0x04)
 
+    def turn_camera(self, dx):
+        from pynput._util.win32 import INPUT
+        steps = (dx+29)//30
+        for i in range(steps):
+            self._check()
+            move = INPUT(type=INPUT.MOUSE)
+            move.value.mi.dwFlags = 0x0001
+            move.value.mi.dx = round(dx*(i+1)/steps)-round(dx*i/steps)
+            self._send(move)
+            sleep(.012)
+
     def execute(self, action, frame, origin):
-        if action.startswith("/"):
+        if action in MOUSE_TURNS:
+            self.turn_camera(self.cfg["camera"]["fine_dx" if action == "camera_fine" else "coarse_dx"])
+        elif action == "cycle_camera":
+            self._key(0x2F)
+        elif action.startswith("/"):
             self.send_chat_command(action)
         elif action == "engine":
             self.toggle_engine()
@@ -153,3 +173,52 @@ class GameActions:
             x, y = self.cfg["ui_clicks"][action]
             h, w = frame.shape[:2]
             self.click_left(origin[0]+round(x*(w-1)), origin[1]+round(y*(h-1)))
+
+class InputWorker:
+    """One in-flight action. Only the producer thread submits or polls it."""
+
+    def __init__(self, control, config):
+        self.control = control
+        self.config = config
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="game-input")
+        self.closing = Event()
+        self.cancelled = Event()
+        self.end_turn = Event()
+        self.pending = None
+        self.valid_until = 0.
+
+    def start(self, action, frame, origin, epoch):
+        if self.pending is not None:
+            raise RuntimeError("Input action already pending")
+
+        self.cancelled.clear()
+        self.end_turn.clear()
+
+        def allowed():
+            return (not self.cancelled.is_set() and not self.closing.is_set() and not self.end_turn.is_set() and self.control.input_allowed(epoch)
+                    and monotonic() <= self.valid_until)
+
+        def run():
+            try:
+                if not allowed():
+                    raise ActionCancelled()
+                GameActions(allowed, self.config).execute(action, frame, origin)
+                return True
+            except OSError as exc:
+                print(f'Input failed: {exc}', flush=True)
+                return False
+            except ActionCancelled:
+                return (action in MOUSE_TURNS and self.end_turn.is_set() and not self.cancelled.is_set()
+                        and self.control.input_allowed(epoch))
+
+        self.pending = self.pool.submit(run)
+
+    def poll(self):
+        if self.pending is None or not self.pending.done():
+            return None
+        future, self.pending = self.pending, None
+        return future.result()
+
+    def close(self):
+        self.closing.set()
+        self.pool.shutdown(wait=True, cancel_futures=True)

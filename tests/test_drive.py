@@ -72,6 +72,7 @@ def test_preview_draws_only_surviving_motorcycle():
     background = np.zeros((1, 2, 4, 4), np.float32)
     background[:, 0] = 4  # confident background for the soft road threshold
     ai = Perception.__new__(Perception)
+    ai.rear_reference = None
     ai.previous_view = None
     ai.fov = 75
     ai.segment = Mock(provider="CPU")
@@ -258,7 +259,7 @@ def test_video_preview_has_no_keyboard(tmp_path, monkeypatch):
         monkeypatch.setattr(cv2, name, Mock())
     monkeypatch.setattr(cv2, "waitKey", lambda delay: -1)
     monkeypatch.setattr(cv2, "getWindowProperty", lambda *args: 1)
-    main(["--video", str(path)])
+    main(["--video", str(path), "--tick-log", str(tmp_path/"preview.jsonl")])
     fake.analyze.assert_called_once()
 
 

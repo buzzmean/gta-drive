@@ -125,7 +125,8 @@ def drive_decision(sample, now, epoch, analog=False):
     pulse_time = elapsed if not analog or held_turn else 0.
     keys = keys_for(speed, sample.target, sample.steering, pulse_time,
                     lane_offset=sample.steering if sample.taxi_state else sample.lane, fresh=fresh)
-    if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "attempts_exhausted")
+    if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "attempts_exhausted",
+                          "camera_align", "camera_misaligned")
             and fresh and speed is not None and 0 < speed < MIN_BRAKE_SPEED):
         keys.add("space")
     if held_turn and speed is not None:
@@ -277,12 +278,20 @@ class Control(AbstractContextManager):
                     self.apply(RELEASED)
                     print("ACTIVE" if self.active else "PAUSED", flush=True)
 
+    def throttle_released(self):
+        with self.lock:
+            return 'w' not in self.held and 'reverse' not in self.held
+
+    def input_allowed(self, epoch):
+        with self.lock:
+            return self.active and not self.emergency and not self.done.is_set() and self.epoch == epoch
+
     def submit(self, sample):
         with self.lock:
             if sample.captured < self.sample.captured or sample.captured < self.epoch or self.emergency:
                 return
             self.sample = sample
-            if sample.target <= 0 and "w" in self.held:
+            if "w" in self.held and (sample.target <= 0 or monotonic()-sample.captured > .6):
                 self.output_reason = sample.reason
                 self.apply(RELEASED)
 

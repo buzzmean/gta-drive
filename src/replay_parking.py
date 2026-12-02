@@ -1,7 +1,6 @@
 """Read the parking DVR without instantiating any keyboard, gamepad or menu adapter."""
 import argparse
 import json
-from inspect import signature
 from pathlib import Path
 from time import monotonic
 
@@ -13,24 +12,28 @@ from .control import Sample, drive_decision
 from .hud_perception import HUDPerception
 from .planner import TaxiPlanner, red_signal
 from .speedometer import SpeedHistory, Speedometer
-from .taxi_fsm import State, TaxiFSM
+from .taxi_fsm import Intent, TaxiFSM
 
 
-def replay(path):
+def replay(path, times=None):
     cfg = load_config()
     ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    ai.camera_mode = cfg["camera"]["mode"]
+    ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()
     speeds, planner, mission = SpeedHistory(), TaxiPlanner(cfg), TaxiFSM(cfg)
-    mission.enter(State.DRIVE_TO_PICKUP, 14., "JOIN_ROAD")
-    feedback_supported = "throttle_applied" in signature(planner.decide).parameters
+    eligibility = TaxiPlanner(cfg)
+    mission.begin_camera_check()
     capture = cv2.VideoCapture(str(path))
     try:
         if not capture.isOpened():
             raise OSError(path)
         fps = capture.get(cv2.CAP_PROP_FPS)
         applied_throttle = False
-        for half_second in range(28, 59):
-            t = half_second / 2
+        epoch = None
+        for t in (times if times is not None else (i/2 for i in range(28, 59))):
+            if epoch is None:
+                epoch = t
             frame_id = round(t * fps)
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
             ok, frame = capture.read()
@@ -42,20 +45,26 @@ def replay(path):
             scene = ai.analyze(frame)
             model_time = monotonic()
             hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t)
+            eligible = eligibility.decide(scene, hud, Intent("join_road"), speed, t)
             intent = mission.update(hud, speed if speeds.last_valid == t else None, t,
-                                    on_road=planner.on_road(scene))
+                                    on_road=planner.on_road(scene) and eligible.clear_corridor,
+                                    fresh=monotonic()-captured <= .6,
+                                    camera_issue=scene.camera_issue,
+                                    lane_offset=scene.lane.lane_offset if scene.lane else None)
             red = any(o.name == "traffic light" and red_signal(frame, o.box) for o in scene.objects)
             motion = planner.decide(scene, hud, intent, speed, t, red, recovery_enabled=mission.on_delivery_leg,
                                     speed_estimated=speeds.last_valid != t,
-                                    **({"throttle_applied": applied_throttle} if feedback_supported else {}))
+                                    throttle_applied=applied_throttle)
             sample = Sample(t, speed, speeds.last_valid, motion.target, motion.steer, None, motion.reason,
                             taxi_state=mission.state.value, reverse_until=motion.reverse_until)
-            keys, reason = drive_decision(sample, t, 14.)
+            keys, reason = drive_decision(sample, t, epoch)
             applied_throttle = "w" in keys
-            yield dict(frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
+            yield dict(control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
                        model_age_ms=(monotonic()-model_time)*1000, speed=speed, estimated=speeds.last_valid != t,
                        gps_angle=hud.nav.gps_angle, has_route_line=hud.nav.has_route_line,
                        line_quality=getattr(hud.nav, "line_quality", None), speed_source="rapidocr" if speeds.last_valid == t else "held" if speed is not None else "unknown",
+                       camera_phase=getattr(mission, "camera_phase", None), camera_attempt=getattr(mission, "camera_attempts", 0),
+                       camera_misaligned=getattr(scene, "camera_misaligned", None), cycle_view=getattr(mission, "cycle_view_now", False),
                        camera_issue=getattr(scene, "camera_issue", None), visual_motion=getattr(scene, "visual_motion", None), detections=len(scene.objects), state=mission.state.value, phase=mission.phase,
                        action=motion.action or intent.action, recovery=sorted(getattr(planner, "failed", ())),
                        target=motion.target, steer=motion.steer, reason=motion.reason,

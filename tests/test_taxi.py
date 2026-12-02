@@ -24,15 +24,23 @@ ROAD = replace(IDLE, nav=Navigation(.25, .1, has_route_line=True))
 ZONE = replace(IDLE, nav=Navigation(0, 0, True, True))
 
 
+def calibrated(config):
+    f = TaxiFSM(config)
+    for t in (-.3, -.2, -.1):
+        assert f.update(IDLE, 0, t).action is None
+    assert f.control_ready and f.state == State.TAKE_ORDER
+    return f
+
+
 @pytest.mark.parametrize("on_foot", [True, False])
 def test_complete_order(config, on_foot):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     assert f.update(IDLE, 0, 0).action == "/cmenu"
     assert f.update(IDLE, 0, .39).action is None
     assert f.update(IDLE, 0, .4).action == "select_delivery"
     assert f.update(IDLE, 0, .79).action is None
     assert f.update(IDLE, 0, .8).action == "menu_enter"
-    f.update(ROAD, 0, 3)
+    f.update(ROAD, 0, 3, accepted=True)
     assert f.state == State.DRIVE_TO_PICKUP
     assert f.update(ROAD, 40, 4).motion == "join_road"
     assert f.update(ZONE, 12, 5).motion == "stop"
@@ -45,20 +53,22 @@ def test_complete_order(config, on_foot):
         assert f.update(ROAD, 0, 15).action == "engine"
     f.update(ROAD, 0, 16, event=OrderEvent(f.order_id, "picked_up", 16))
     assert f.state == State.DRIVE_TO_DROPOFF
-    assert f.update(ROAD, 20, 17).motion == "drive"
+    assert f.update(ROAD, 20, 17).motion == "join_road"
     assert f.update(ZONE, 5, 18).motion == "stop"
     f.update(ZONE, 0, 19)
     f.update(IDLE, 0, 20)
     assert f.state == State.DRIVE_TO_DROPOFF
     f.update(IDLE, 0, 22, event=OrderEvent(f.order_id, "delivered", 22))
-    assert f.state == State.TAKE_ORDER
-    assert f.update(IDLE, 0, 23).action == "/cmenu"
+    assert f.state == State.COMPLETE
+    for t in (23, 23.1, 23.2):
+        assert f.update(IDLE, 0, t).action is None
+    assert f.update(IDLE, 0, 23.3).action == "/cmenu"
 
 
 @pytest.mark.parametrize("dialog_open", [False, True])
 def test_missing_delivery_route_closes_only_visible_menu(config, dialog_open):
     initial = replace(IDLE, dialog_open=dialog_open)
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.update(initial, 0, 0)
     assert f.update(initial, 0, 1).action == "select_delivery"
     assert f.update(initial, 0, 2).action == "menu_enter"
@@ -73,19 +83,19 @@ def test_missing_delivery_route_closes_only_visible_menu(config, dialog_open):
 @pytest.mark.parametrize("angle", [0., .25])
 def test_same_gps_immediately_confirms_delivery(config, angle):
     hud = replace(ROAD, nav=Navigation(angle, has_route_line=True), dialog_open=True)
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.update(hud, 0, 0)
     f.update(hud, 0, 1)
     assert f.update(hud, 0, 2).action == "menu_enter"
     assert f.update(hud, 0, 2.001).action is None
     assert f.state == State.TAKE_ORDER
-    assert f.update(replace(hud, dialog_open=False), 0, 2.01) == Intent("join_road")
+    assert f.update(replace(hud, dialog_open=False), 0, 2.01, accepted=True) == Intent("join_road")
     assert f.state == State.DRIVE_TO_PICKUP
 
 
 @pytest.mark.parametrize("leg", [State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF])
 def test_arrival_requires_motion_on_each_leg(config, leg):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(State.DRIVE_TO_PICKUP, 0)
     f.update(ROAD, 20, 1)
     f.enter(leg, 2)
@@ -98,7 +108,7 @@ def test_arrival_requires_motion_on_each_leg(config, leg):
 
 
 def test_pickup_fallback_runs_once_and_times_out(config):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(State.DRIVE_TO_PICKUP, 0)
     f.update(ZONE, 10, 1)
     f.update(ZONE, 0, 2)
@@ -111,7 +121,7 @@ def test_pickup_fallback_runs_once_and_times_out(config):
 
 
 def test_pickup_waits_for_receipt_with_changed_route_while_marker_still_near(config):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(State.DRIVE_TO_PICKUP, 0)
     f.update(ZONE, 10, 1)
     f.update(ZONE, 0, 2)
@@ -121,11 +131,11 @@ def test_pickup_waits_for_receipt_with_changed_route_while_marker_still_near(con
 
 
 def test_late_gps_cancels_retry(config):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.phase_to("confirm", 0)
     timeout = config["timing"]["order_retry"]
     assert f.update(IDLE, 0, timeout).action is None
-    assert f.update(ROAD, 0, timeout+.1).action is None
+    assert f.update(ROAD, 0, timeout+.1, accepted=True).action is None
     assert f.state == State.DRIVE_TO_PICKUP
 
 
@@ -144,7 +154,7 @@ def test_dialog_requires_center_panel_and_content(config):
 
 
 def test_repair_priority_resume_and_cooldown(config):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(State.DRIVE_TO_DROPOFF, 0)
     damaged = replace(ROAD, health=.29, fuel=.06)
     assert f.update(damaged, 30, 2).motion == "stop"
@@ -158,7 +168,7 @@ def test_repair_priority_resume_and_cooldown(config):
 
 @pytest.mark.parametrize("urgent,by_timeout", [(True, False), (False, True)])
 def test_station_queue_fill_and_restore(config, urgent, by_timeout):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     if urgent:
         f.enter(State.DRIVE_TO_DROPOFF, 0)
         f.update(replace(ROAD, fuel=.14), 30, 0)
@@ -396,7 +406,7 @@ def test_asphalt_priority_and_directional_fork(config, sign):
 @pytest.mark.parametrize("leg", [State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF])
 def test_lane_lost_without_pavement_holds_without_reverse(config, leg):
     p = TaxiPlanner(config)
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(leg, 0)
     road = np.zeros((80,120), np.uint8)
     scene = Scene(road, road, None, [], "CPU", 1)
@@ -409,7 +419,7 @@ def test_lane_lost_without_pavement_holds_without_reverse(config, leg):
 
 
 def test_join_hold_requires_two_seconds_and_consecutive_moving_frames(config):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(State.DRIVE_TO_PICKUP, 0)
     for now, on_road, speed in [(0, False, 8), (.2, True, 8), (.3, True, 8),
                                 (1.9, True, 8), (2., False, 8), (2.1, True, 8),
@@ -516,7 +526,7 @@ def test_straight_cruise_with_target_behind(config):
     road = np.ones((100, 200), np.uint8)
     scene = Scene(road, road*0, Lane((105,60), .05, 0), [], "CPU", 1)
     def drive(s, angle):
-        return p.decide(s, replace(ROAD, nav=Navigation(angle)), Intent("drive"), 40, 0)
+        return p.decide(s, replace(ROAD, nav=Navigation(angle, has_route_line=True)), Intent("drive"), 40, 0)
     road[:, :15] = road[:, -15:] = 0
     drive(scene, 1)
     drive(scene, 1)
@@ -531,7 +541,7 @@ def test_straight_cruise_with_target_behind(config):
 
 @pytest.mark.parametrize("leg,sign", [(State.DRIVE_TO_PICKUP, 1), (State.DRIVE_TO_DROPOFF, -1)])
 def test_uturn_trigger_alignment_and_cooldown(config, leg, sign):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(leg, 0)
     def step(t, angle):
         return f.update(replace(ROAD, nav=Navigation(angle, has_route_line=angle is not None)), 25, t)
@@ -542,7 +552,9 @@ def test_uturn_trigger_alignment_and_cooldown(config, leg, sign):
     turn = step(6.51, sign)
     assert f.phase == "UTURN" and turn.turn_direction == sign
     assert step(6.6, -.45*sign) == turn
-    assert step(7, .44*sign).motion == "drive"
+    assert step(7, .44*sign).motion == "camera_align"
+    assert step(7.1, .44*sign).motion == "camera_align"
+    assert step(7.2, .44*sign).motion == "drive"
     assert f.state == leg and f.phase == "open"
     assert step(8, sign).motion == step(16.99, sign).motion == "drive"
     assert step(17, sign) == turn
@@ -610,37 +622,67 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     from types import SimpleNamespace
     frame = np.zeros((200,400,3), np.uint8)
     mask = np.ones(frame.shape[:2], np.uint8)
-    scene = Scene(mask, mask*0, Lane((200,100),0,0), [], "CPU", 1)
+    scene = Scene(mask, mask*0, Lane((200,100),0,0), [], "CPU", 1, ego_box=(146, 88, 258, 166))
     stream = Mock(region={"left": -100, "top": 40})
     mask[:, :20] = mask[:, -20:] = 0
-    stream.read.side_effect = [frame+i for i in range(6)] + [None]
+    from time import monotonic, sleep
+    from src.control import drive_decision
+    import json
+    from src import game_input
+    issued = []
+    samples = []
+    turns = []
+    started = monotonic()
+
+    def capture_frame():
+        if samples and samples[-1].target > 0:
+            return None
+        assert monotonic()-started < 8, issued
+        sleep(.025)
+        return frame + len(samples) % 255
+
+    stream.read.side_effect = capture_frame
     monkeypatch.setattr(drive, "LiveScreenCapture", lambda region: nullcontext(stream))
     model = Mock()
-    model.analyze.return_value = scene
+    model.analyze.side_effect = lambda _: replace(scene, ego_box=None, camera_mode="third_person",
+                                                   camera_issue=None if turns else "oblique_ego_view")
     monkeypatch.setattr(drive, "Perception", lambda *args: model)
     meter = Mock()
     meter.read.return_value = 0
+    meter.ocr.side_effect = lambda *a, **kw: ([["Заказ №123 принят", .99]], 0) if "menu_enter" in issued else ([], 0)
     monkeypatch.setattr(drive, "Speedometer", lambda *args: meter)
     sensors = Mock()
-    sensors.read.side_effect = [IDLE]*3 + [ROAD]*3
+    sensors.read.side_effect = lambda *a, **kw: ROAD if "menu_enter" in issued else IDLE
     monkeypatch.setattr(drive, "HUDPerception", lambda cfg: sensors)
     driver = SimpleNamespace(active=True, emergency=False, done=Mock(), epoch=0,
-                             gamepad=None, submit=Mock(), observe_speed=Mock(), consume_throttle=lambda: False)
+                             gamepad=None, submit=Mock(side_effect=samples.append), observe_speed=Mock(),
+                             input_allowed=lambda epoch: True, throttle_released=lambda: True, consume_throttle=lambda: False)
     driver.done.is_set.return_value = False
     monkeypatch.setattr(drive, "Control", lambda *args, **kwargs: nullcontext(driver))
+    def execute(action, frame, origin):
+        issued.append(action)
+        if action == "/cmenu":
+            sleep(.8)  # longer than the independent input watchdog's lease
+        if action == "camera_fine":
+            sleep(.75)
+            turns.append(True)
     actions = Mock()
-    monkeypatch.setattr(drive, "GameActions", lambda *args: actions)
-    clock = iter([v+.001*i for v in range(1,9) for i in range(4 if v in (1,2,3) else 3)])
-    monkeypatch.setattr(drive, "monotonic", lambda: next(clock))
-    drive.main(["--tick-log", str(tmp_path / "ticks.jsonl")])
-    assert [c.args[0] for c in actions.execute.call_args_list] == ["/cmenu", "select_delivery", "menu_enter"]
+    actions.execute.side_effect = execute
+    monkeypatch.setattr(game_input, "GameActions", lambda *args: actions)
+    log = tmp_path / "ticks.jsonl"
+    drive.main(["--tick-log", str(log)])
+    assert issued == ["camera_fine", "/cmenu", "select_delivery", "menu_enter"]
+    assert sum(sample.reason == "input_pending" for sample in samples) >= 5
+    for previous, current in zip(samples, samples[1:]):
+        assert drive_decision(previous, current.captured, 0)[1] != "frame_timeout"
+    assert all(json.loads(row).get("reason") != "frame_timeout" for row in log.read_text().splitlines())
     last = driver.submit.call_args.args[0]
     assert last.taxi_state == "DRIVE_TO_PICKUP" and last.target > 0 and last.backend == "SendInput"
     assert last.reason == "join_road" and last.steering == last.lane == 0 and last.target <= 16
 
 
 def test_repair_during_station_queue(config):
-    f = TaxiFSM(config)
+    f = calibrated(config)
     f.enter(State.REFUEL,0,"queue")
     busy = replace(ZONE, health=.29, pumps=(Pump(.5,.8,True),))
     assert f.update(busy,0,10).action == "/repaircar"

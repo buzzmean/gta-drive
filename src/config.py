@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+DEFAULT_EGO_MASK = (.37, .42, .65, .84)
+
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.json"
 
 
@@ -29,6 +31,26 @@ def load_config(path=DEFAULT_CONFIG):
     for x, y in [*config["ui_clicks"].values(), config["hud"]["map_center"]]:
         if not (0 <= x <= 1 and 0 <= y <= 1):
             raise ValueError("Invalid normalized point")
+    preflight = config.setdefault("preflight", {"frames": 3, "max_gap": .6, "min_hp": .30, "min_fuel": .15})
+    if not (type(preflight["frames"]) is int and preflight["frames"] >= 3
+            and 0 < preflight["max_gap"] <= .6
+            and all(0 <= preflight[k] < 1 for k in ("min_hp", "min_fuel"))):
+        raise ValueError("Invalid preflight settings")
+    camera = config.setdefault("camera", {})
+    camera.setdefault("mode", "third_person")
+    left, top, right, bottom = camera.setdefault("ego_mask_xyxy", DEFAULT_EGO_MASK)
+    if not (0 < left < .5 < right < 1 and .36 <= top < bottom <= 1):
+        raise ValueError("Invalid camera ego_mask_xyxy")
+    camera.setdefault("coarse_dx", 480)
+    camera.setdefault("fine_dx", 135)
+    camera.setdefault("max_attempts", 16 if camera["mode"] == "third_person" else 5)
+    camera.setdefault("settle_seconds", .5)
+    if not (camera["mode"] in ("hood", "third_person")
+            and type(camera["max_attempts"]) is int and 1 <= camera["max_attempts"] <= 32
+            and all(type(camera[k]) is int for k in ("fine_dx", "coarse_dx"))
+            and 0 < camera["fine_dx"] < camera["coarse_dx"] <= 1000
+            and .3 <= camera["settle_seconds"] <= 2):
+        raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
     if not (0 < d.setdefault("yard_speed", 16) <= 18 and
             1.2 <= d.setdefault("exit_turn_seconds", 1.4) <= 1.6):

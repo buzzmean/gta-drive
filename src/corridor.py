@@ -4,6 +4,8 @@ from enum import StrEnum
 
 import numpy as np
 
+from .config import DEFAULT_EGO_MASK
+
 
 class Corridor(StrEnum):
     CONFIRMED = "CONFIRMED"
@@ -18,32 +20,120 @@ class Candidate:
     reason: str
 
 
+def hood_view_issue(road, ego_box):
+    h, w = road.shape
+    if ego_box is not None:
+        x1, _, x2, y2 = ego_box
+        if x1 < .60*w and x2 > .40*w and y2 >= .65*h:
+            return "hood_view_occupied"
+    # Check near pavement even when the detector misses the player's body.
+    near = road[int(.57*h):int(.86*h), int(.40*w):int(.60*w)]
+    if not near.size or not np.all(near.mean(axis=1) >= .75):
+        return "hood_view_unconfirmed"
+    return None
+
+
+def third_person_rows(height, mask):
+    near = int(mask[1]*height)-max(1, round(.015*height))
+    return min(int(.38*height), near-max(1, round(.12*height))), near
+
+
+def third_person_issue(road, box, mask=DEFAULT_EGO_MASK):
+    h, w = road.shape
+    if box:
+        x1, y1, x2, y2 = box
+        if x2-x1 > 2.5*(y2-y1) or abs((x1+x2)/2-w/2) > .12*w:
+            return "oblique_ego_view"
+    far, near = third_person_rows(h, mask)
+    front = road[far:near+1, int(.43*w):int(.57*w)]
+    # Dark asphalt can split the centre stripe. Require a continuous parallel
+    # strip above a shoulder as well as near pavement on that same side.
+    left, roof, right, bottom = mask
+    supported = False
+    for inner, outer in ((left+.035, left-.025), (right-.035, right+.025)):
+        strip = road[far:near+1, int((inner-.025)*w):int((inner+.025)*w)]
+        shoulder = road[int(roof*h):int(min(bottom, roof+.14)*h),
+                        int((outer-.025)*w):int((outer+.025)*w)]
+        if (strip.size and shoulder.size and np.all(strip.mean(axis=1) >= .75)
+                and np.all(shoulder.mean(axis=1) >= .65)):
+            supported = True
+    if not supported and (not front.size or not np.all(front.mean(axis=1) >= .8)):
+        return "forward_pavement_unconfirmed"
+    left, roof, right, bottom = mask
+    side_rows = road[int(roof*h):int(min(bottom, roof+.14)*h)]
+    margin = max(1, round(.08*w))
+    edges = [side_rows[:, max(0, int(left*w)-margin):int(left*w)],
+             side_rows[:, int(right*w):int(right*w)+margin]]
+    if not any(edge.size and edge.mean() >= .65 for edge in edges):
+        return "side_pavement_unconfirmed"
+    return None
+
+
+def visible_road_rows(scene):
+    h = scene.drivable_area.shape[0]
+    if scene.camera_mode == "third_person":
+        return third_person_rows(h, scene.ego_mask)
+    return int(.38*h), int(.74*h)
+
+
 def evaluate(scene, direction):
+    candidate = _evaluate(scene, direction, False)
+    if (scene.camera_mode == "third_person" and direction and candidate.reason in
+            ("pavement_gap_or_width", "boundaries_unseen")):
+        return _evaluate(scene, direction, True)
+    return candidate
+
+
+def _evaluate(scene, direction, shoulder_path):
     if scene.camera_issue:
         return Candidate(direction, Corridor.UNKNOWN, scene.camera_issue)
     road = scene.drivable_area
     h, w = road.shape
     # Inspect every row including the far stopping margin. Width includes
     # lateral margin for the turn. No depth or stopping distance is inferred.
-    near, far = int(.74*h), int(.38*h)
+    far, near = visible_road_rows(scene)
+    if far < .22*h or near <= far:
+        return Candidate(direction, Corridor.UNKNOWN, "insufficient_visible_road")
+    if scene.camera_mode == "third_person":
+        # A visible exit must stay connected to pavement beside the masked body.
+        left, roof, right, bottom = scene.ego_mask
+        apron = road[int(roof*h):int(min(bottom, .74)*h)]
+        side_width = max(1, round(.06*w))
+        edges = [apron[:, max(0, int(left*w)-side_width):int(left*w)],
+                 apron[:, int(right*w):int(right*w)+side_width]]
+        required = edges if direction == 0 else [edges[0 if direction < 0 else 1]]
+        if any(not edge.size or not np.all(edge.mean(axis=1) >= .7) for edge in required):
+            return Candidate(direction, Corridor.UNKNOWN, "disconnected_near_pavement")
+    near_x = .5
+    far_x = .5 + direction*.28
+    if shoulder_path:
+        near_x = (scene.ego_mask[0]-.035 if direction < 0 else scene.ego_mask[2]+.035)
+        far_x = near_x+direction*.06
     bounded_rows = 0
     for obj in scene.objects:
         if obj.name == "traffic light":
             continue
         x, y, width, height = obj.box
         foot = (y+height)/h
-        if foot < .32 or y/h > .84:
+        if direction and scene.camera_mode == "third_person":
+            left, roof, right, bottom = scene.ego_mask
+            side = (left-.06, left) if direction < 0 else (right, right+.06)
+            if foot >= roof and y/h < bottom and x/w < side[1] and (x+width)/w > side[0]:
+                return Candidate(direction, Corridor.BLOCKED, obj.name)
+        if foot < min(.32, far/h) or y/h > .84:
             continue
-        fraction = float(np.clip((.74-foot)/.36, 0, 1))
-        center = .5 + direction*.28*fraction
+        fraction = float(np.clip((near-foot*h)/(near-far), 0, 1))
+        center = near_x + (far_x-near_x)*fraction
         margin = .08 if direction else .07
         if x/w <= center+margin and (x+width)/w >= center-margin:
             return Candidate(direction, Corridor.BLOCKED, obj.name)
     for y in range(far, near+1):
         fraction = (near-y)/max(1, near-far)
-        center = .5 + direction*.28*fraction
+        center = near_x + (far_x-near_x)*fraction
         half = .075 - .025*fraction + abs(direction)*.015
         lo, hi = int((center-half)*w), int((center+half)*w)+1
+        if lo < 0 or hi > w:
+            return Candidate(direction, Corridor.UNKNOWN, 'outside_visible_road')
         strip = road[y, lo:hi]
         if strip.size < 3 or np.count_nonzero(strip) < .96*strip.size:
             return Candidate(direction, Corridor.UNKNOWN, "pavement_gap_or_width")
@@ -51,7 +141,9 @@ def evaluate(scene, direction):
         # all-road segmentation offers no evidence of where a yard ends.
         left = road[y, :lo]
         right = road[y, hi:]
-        if np.count_nonzero(left == 0) >= .02*w and np.count_nonzero(right == 0) >= .02*w:
+        left_boundary = np.count_nonzero(left == 0) >= .02*w
+        right_boundary = np.count_nonzero(right == 0) >= .02*w
+        if (left_boundary and right_boundary) or (shoulder_path and (left_boundary or right_boundary)):
             bounded_rows += 1
         if direction and fraction > .25 and scene.lane_lines[y, lo:hi].any():
             return Candidate(direction, Corridor.UNKNOWN, "line_crossing")

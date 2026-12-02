@@ -49,7 +49,7 @@ def test_red_on_empty_road():
 
 def test_blocked_with_and_without_detour():
     scene = observation()
-    scene.objects.append(Detection("car", .9, (90, 34, 20, 15), 15))
+    scene.objects.append(Detection("car", .9, (90, 26, 20, 8), 15))
     detour = steps(scene, mode="drive")[-1]
     assert detour.target > 0 and abs(detour.steer) >= .35
     scene.drivable_area[:, :80] = scene.drivable_area[:, 120:] = 0
@@ -71,13 +71,21 @@ def test_no_blind_reverse_or_repeated_failed_exit():
         assert not m.target and not m.reverse_until and not m.action
 
 
-def test_recorded_parking_episodes():
+def test_recorded_parking_episodes(monkeypatch):
+    from src.game_input import GameActions
+    monkeypatch.setattr(GameActions, "__init__", lambda *a, **k: pytest.fail("live input in replay"))
     from src.replay_parking import replay
     path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.02 - 07.56.52.17.DVR.mp4"
     if not path.is_file():
         pytest.skip("Optional real DVR recording is unavailable")
     rows = list(replay(path))
     assert [r["media_s"] for r in rows] == [i/2 for i in range(28, 59)]
+    requests = [r for r in rows if r["action"] in ("camera_fine", "camera_coarse")]
+    camera = load_config()["camera"]
+    assert (camera["mode"], camera["max_attempts"], camera["settle_seconds"]) == ("third_person", 16, .5)
+    assert 0 < len(requests) <= camera["max_attempts"]
+    assert all(r["state"] == "CALIBRATE" and not r["control_ready"] and r["action"] != "/cmenu" for r in rows)
+    assert all(r["camera_misaligned"] and r["corridor"]["state"] == "UNKNOWN" for r in rows)
     for episode in (rows[:12], rows[12:]):
         assert all(r["applied"] == [] and r["adapter"] == "dry-run" for r in episode)
         assert all(r["target"] == 0 and not {"reverse", "w"}.intersection(r["simulated_keys"])
@@ -121,7 +129,7 @@ def test_receipts_are_scoped_fresh_and_cannot_restart_a_stopped_job():
         assert f.phase == "deliver"
     receipt = OrderEvent(2, "delivered", 10.)
     f.update(HUD_ROUTE, 0, 10., event=receipt)
-    assert f.state == State.TAKE_ORDER
+    assert f.state == State.COMPLETE
     f.enter(State.DRIVE_TO_DROPOFF, 11., "deliver")
     f.order_id = 3
     f.update(HUD_ROUTE, 0, 11., event=receipt)
@@ -168,6 +176,8 @@ def test_screen_receipt_requires_verified_id_and_rejects_repeated_text():
         ocr.return_value = ([[text, .95]], 0)
         return reader.read(frame, mission, t)
     feed("accepted 17", 0)  # left over from an older job before the menu opened
+    for t in (.1, .2, .3):
+        mission.update(HUD_ROUTE, 0, t)
     mission.phase_to("confirm", 1)
     feed("accepted 17", 1)
     assert not reader.accepted(1)
@@ -184,3 +194,188 @@ def test_screen_receipt_requires_verified_id_and_rejects_repeated_text():
     mission.update(HUD_ROUTE, 0, 2.3, event=receipt)
     assert mission.state == State.DRIVE_TO_DROPOFF
     assert feed("picked_up 18", 2.4) is None
+
+@pytest.mark.parametrize("box,issue", [((22, 50, 170, 80), "oblique_ego_view"),
+                                       ((110, 50, 180, 90), "oblique_ego_view")])
+def test_bad_camera_preempts_drive_and_resumes_after_settling(box, issue):
+    from src.corridor import third_person_issue
+    from src.taxi_fsm import State, TaxiFSM
+    cfg = load_config()
+    f, p = TaxiFSM(cfg), TaxiPlanner(cfg)
+    scene = observation()
+    scene.camera_issue = third_person_issue(scene.drivable_area, box)
+    assert scene.camera_misaligned and scene.camera_issue == issue
+    f.enter(State.DRIVE_TO_PICKUP, 0)
+    intent = f.update(HUD_ROUTE, 0, 0, camera_issue=scene.camera_issue)
+    assert intent.action == "camera_coarse" and f.camera_phase == "CAMERA_ALIGN"
+    motion = p.decide(scene, HUD_ROUTE, intent, 0, 0)
+    assert motion.target == 0 and p.diagnostics["state"] == "UNKNOWN"
+    assert f.update(HUD_ROUTE, 0, .1, camera_issue=issue).action is None
+    scene.camera_issue = third_person_issue(scene.drivable_area, (62, 58, 135, 95))
+    assert not scene.camera_misaligned
+    for t in (.52, .6):
+        assert f.update(HUD_ROUTE, 5, t, camera_issue=None) == Intent("camera_align")
+    assert f.update(HUD_ROUTE, 5, .7, camera_issue=None) == Intent("drive")
+
+
+def test_camera_budget_and_view_switch_cooldown():
+    from src.taxi_fsm import State, TaxiFSM
+    cfg = load_config()
+    f = TaxiFSM(cfg)
+    f.enter(State.DRIVE_TO_DROPOFF, 0)
+    f.camera.update(mode="hood", max_attempts=5)
+    for t in (0., .5, 1., 1.5, 2.):
+        assert f.update(HUD_ROUTE, 0, t, camera_issue="hood_view_occupied").action == "cycle_camera"
+        assert f.camera_guard(None, t+.1) == Intent("camera_align")
+    assert f.camera_guard("hood_view_occupied", 2.51) == Intent("camera_misaligned")
+
+
+def test_alignment_waits_for_three_fresh_views_across_pulse_deadline():
+    from src.taxi_fsm import TaxiFSM
+
+    mission = TaxiFSM(load_config())
+    assert mission.camera_guard("oblique_ego_view", 0).action == "camera_coarse"
+    assert mission.camera_guard(None, .69).action is None
+    assert mission.camera_guard("ego_geometry_unobserved", .71).action is None
+    mission.camera_observation_gap(20)
+    assert mission.camera_guard("ego_geometry_unobserved", 20.01).action is None
+    assert mission.camera_attempts == 1
+    for t in (20.69, 20.75):
+        assert mission.camera_guard(None, t) == Intent("camera_align")
+        assert mission.camera_attempts == 1
+    assert mission.camera_guard(None, 20.85) is None
+
+
+def test_centered_roof_with_open_pavement():
+    from src.corridor import third_person_issue
+    from src.corridor import Corridor, evaluate
+
+    scene = observation()
+    scene.ego_box = None
+    scene.drivable_area[44:83, 73:129] = 0
+    assert third_person_issue(scene.drivable_area, scene.ego_box) is None
+    assert evaluate(scene, 0).state == Corridor.CONFIRMED
+    scene.drivable_area[36:39] = 0
+    assert third_person_issue(scene.drivable_area, scene.ego_box) == "forward_pavement_unconfirmed"
+
+
+def test_rear_view_in_delivery_recording():
+    import cv2
+    from src.ai_perception import Perception
+    from src.taxi_fsm import TaxiFSM
+
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 01.55.17.20.DVR.mp4"
+    if not path.is_file():
+        pytest.skip("Optional delivery DVR recording is unavailable")
+    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    capture = cv2.VideoCapture(str(path))
+    mission = TaxiFSM(load_config())
+    mission.camera_guard("oblique_ego_view", 14)
+    try:
+        for t in (14.80, 14.85, 14.90):
+            capture.set(cv2.CAP_PROP_POS_MSEC, t*1000)
+            ok, frame = capture.read()
+            assert ok
+            scene = ai.analyze(frame)
+            assert not scene.camera_misaligned
+            intent = mission.camera_guard(scene.camera_issue, t)
+            if t < 14.90:
+                assert intent == Intent("camera_align")
+            else:
+                assert intent is None
+        capture.set(cv2.CAP_PROP_POS_MSEC, 17.1*1000)
+        ok, frame = capture.read()
+        assert ok and ai.analyze(frame).camera_misaligned
+    finally:
+        capture.release()
+
+
+def test_hood_view_and_corridor_without_ego_detection():
+    from src.corridor import Corridor, evaluate, hood_view_issue
+    scene = observation()
+    scene.camera_mode = "hood"
+    assert hood_view_issue(scene.drivable_area, None) is None
+    assert evaluate(scene, 0).state == Corridor.CONFIRMED
+    scene.objects.append(Detection("car", .9, (84, 40, 35, 18), 6))
+    assert evaluate(scene, 0).state == Corridor.BLOCKED
+    scene.drivable_area[65:78, 70:130] = 0
+    assert hood_view_issue(scene.drivable_area, None) == "hood_view_unconfirmed"
+    assert hood_view_issue(scene.drivable_area, (70, 50, 130, 80)) == "hood_view_occupied"
+
+
+def test_cycle_camera_sends_v_scan_code():
+    from src.game_input import GameActions
+    actions = GameActions(lambda: True, load_config())
+    actions._key = Mock()
+    actions.execute("cycle_camera", None, None)
+    actions._key.assert_called_once_with(0x2F)
+
+
+@pytest.mark.parametrize("lane,action,dx", [(None, "camera_coarse", 480),
+                                           (.351, "camera_coarse", 480),
+                                           (-.35, "camera_fine", 135), (0., "camera_fine", 135)])
+def test_two_stage_camera_uses_relative_mouse_only(monkeypatch, lane, action, dx):
+    from src.game_input import GameActions
+    from src.taxi_fsm import TaxiFSM
+    cfg = load_config()
+    mission = TaxiFSM(cfg)
+    assert mission.camera_guard("oblique_ego_view", 0., lane).action == action
+    inputs = GameActions(lambda: True, cfg)
+    packets = []
+    inputs._send = lambda event: packets.append((event.value.mi.dx, event.value.mi.dy, event.value.mi.dwFlags))
+    monkeypatch.setattr("src.game_input.sleep", lambda _: None)
+    inputs.execute(action, None, None)
+    assert sum(x for x, _, _ in packets) == dx
+    assert all(0 < x <= 30 and y == 0 and flag == 1 for x, y, flag in packets)
+    for t in (.05, .1):
+        assert mission.camera_guard(None, t, lane) == Intent("camera_align")
+    assert mission.camera_guard(None, .15, lane) is None
+
+
+def test_configured_mask_preserves_adjacent_obstacle():
+    from src.corridor import Corridor, evaluate, third_person_issue
+    scene = observation()
+    scene.ego_mask = (.30, .56, .70, .91)
+    scene.drivable_area[56:91, 60:140] = 0
+    assert third_person_issue(scene.drivable_area, None, scene.ego_mask) is None
+    assert evaluate(scene, 0).state == Corridor.CONFIRMED
+    scene.objects.append(Detection("person", .9, (141, 58, 8, 15), 4))
+    assert evaluate(scene, 1).state == Corridor.BLOCKED
+    scene.drivable_area[51:53] = 0
+    assert evaluate(scene, 0).state == Corridor.UNKNOWN
+
+
+def test_latest_rear_view_passes_preflight_and_has_parking_exit():
+    from src.replay_parking import replay
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 02.30.02.23.DVR.mp4"
+    if not path.exists():
+        pytest.skip("Optional December 3 parking recording unavailable")
+    rows = list(replay(path, [8.8+i*.1 for i in range(12)]))
+    assert not any(row["camera_misaligned"] for row in rows)
+    assert [r["control_ready"] for r in rows[:3]] == [False, False, True]
+    assert rows[2]["state"] == "TAKE_ORDER" and rows[3]["action"] == "/cmenu"
+    assert all(r["applied"] == [] for r in rows)
+    assert 0 < rows[-1]["eligible_join_target"] <= 16
+    assert rows[-1]["state"] == "TAKE_ORDER"  # This recording contains no acceptance receipt.
+
+
+@pytest.mark.parametrize("failure", ["camera", "timeout", "fuel", "hp", "speed", "busy", "gap"])
+def test_failed_preflight_requires_new_consecutive_samples(failure):
+    from src.taxi_fsm import State, TaxiFSM
+    mission = TaxiFSM(load_config())
+    mission.update(HUD_ROUTE, 0, 0)
+    mission.update(HUD_ROUTE, 0, .1)
+    t = .9 if failure == "gap" else .2
+    hud = replace(HUD_ROUTE, fuel=.08 if failure == "fuel" else .8,
+                  health=None if failure == "hp" else .9)
+    out = mission.update(hud, None if failure == "speed" else 0, t,
+                         camera_issue="oblique_ego_view" if failure == "camera" else None,
+                         fresh=failure != "timeout", input_ready=failure != "busy")
+    assert out.action != "/cmenu" and not mission.control_ready and mission.state == State.CALIBRATE
+    for i in (1, 2, 3):
+        if mission.control_ready:
+            break
+        assert mission.update(HUD_ROUTE, 0, t+i*.1).action is None
+    assert mission.control_ready
+    assert mission.update(HUD_ROUTE, 0, t+.4, fresh=False).action is None
+    assert mission.state == State.CALIBRATE and not mission.control_ready

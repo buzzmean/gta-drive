@@ -22,19 +22,20 @@ class SpeedHistory:
     def update(self, reading, captured):
         while self.window and captured >= self.window[0][0] + .5:
             self.window.popleft()
-        if reading is not None:
+        if reading is not None and 0 <= reading <= 400:
             self.window.append((captured, reading))
             values = [value for _, value in self.window]
             reference = self.value if captured < self.last_valid + .5 else reading
             # A new speed level needs three supporting samples, even at startup
             # when the window is not yet full.
-            if abs(reading - reference) > 25:
+            jump_limit = min(25., 10.+100.*max(0., captured-self.last_valid))
+            if abs(reading - reference) > jump_limit:
                 center = median(values)
-                support = [v for v in values if abs(v - center) <= 25]
-                if len(support) < 3 or abs(reading - center) > 25:
+                support = [v for v in values if abs(v - reading) <= jump_limit]
+                if len(support) < 3 or abs(reading - center) > jump_limit:
                     return self.value
                 reference = center
-            self.value = round(median(v for v in values if abs(v - reference) <= 25))
+            self.value = round(median(v for v in values if abs(v - reference) <= jump_limit))
             self.last_valid = captured
         return self.value if captured <= self.last_valid + SPEED_HOLD_SECONDS else None
 

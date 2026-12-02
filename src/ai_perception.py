@@ -11,6 +11,9 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from .corridor import hood_view_issue, third_person_issue
+from .config import DEFAULT_EGO_MASK
+
 
 CLASSES = {0: ("person", 1.7), 2: ("car", 1.5), 3: ("motorcycle", 1.2),
            5: ("bus", 3.2), 7: ("truck", 3.1), 9: ("traffic light", 0.9)}
@@ -67,7 +70,7 @@ class Lane:
     lane_heading: float  # radians, right is positive
 
 
-def lane_geometry(road, lines, ego_box=None):
+def lane_geometry(road, lines, ego_box=None, *, bridge_ego=True):
     h, w = road.shape
     anchor = w // 2
     points = []
@@ -76,7 +79,7 @@ def lane_geometry(road, lines, ego_box=None):
     support = max(2, round(.01*w))
     for y in np.unique(np.linspace(int(.28*h), int(.78*h), 41, dtype=int))[::-1]:
         row = road[y].astype(bool)
-        obscured = ey1 <= y < ey2
+        obscured = bridge_ego and ey1 <= y < ey2
         if obscured:
             left_pixels = np.flatnonzero(row[max(0, ex1-margin):ex1])
             right_pixels = np.flatnonzero(row[ex2:ex2+margin])
@@ -132,7 +135,7 @@ def is_ego_vehicle(name, x1, y1, x2, y2, w, h):
     return overlap_w * overlap_h >= .50 * (right - left) * (bottom - top)
 
 
-def _decode_objects(raw, transform, size, fov):
+def _decode_objects(raw, transform, size, fov, exclude_ego=True, ego_mask=None):
     w, h = size
     sx, sy, px, py = transform
     if raw.ndim != 3 or raw.shape[:2] != (1, 84):
@@ -154,7 +157,14 @@ def _decode_objects(raw, transform, size, fov):
                     if score > ego_score:
                         ego_box = int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2))
                         ego_score = score
-                    continue
+                    if exclude_ego:
+                        if ego_mask is None:
+                            continue
+                        left, top, right, bottom = ego_mask
+                        overlap = (max(0, min(x2, right*w)-max(x1, left*w))
+                                   * max(0, min(y2, bottom*h)-max(y1, top*h)))
+                        if overlap >= .80*(x2-x1)*(y2-y1):
+                            continue
                 boxes.append([int(x1), int(y1), int(x2-x1), int(y2-y1)])
                 confidences.append(float(score))
         for i in np.asarray(cv2.dnn.NMSBoxes(boxes, confidences, .35, .45)).flatten():
@@ -215,9 +225,20 @@ class Scene:
     milliseconds: float
     visual_motion: float | None = None
     camera_issue: str | None = None
+    ego_box: tuple | None = None
+    ego_tracked: bool = False
+    camera_mode: str = "third_person"
+    ego_mask: tuple = DEFAULT_EGO_MASK
+
+    @property
+    def camera_misaligned(self):
+        return self.camera_issue is not None
 
 
 class Perception:
+    camera_mode = "third_person"
+    ego_mask = DEFAULT_EGO_MASK
+
     def __init__(self, directory, cpu=False, fov=75):
         self.segment = Model(Path(directory) / "twinlitenet.onnx", cpu)
         self.detect = Model(Path(directory) / "yolov8n.onnx", cpu)
@@ -233,7 +254,8 @@ class Perception:
         raw, = self.detect.run(det)
         ms = 1000 * (perf_counter()-start)
         road, lines = mask(da, size, road=True), mask(ll, size)
-        objects, ego_box = _decode_objects(raw, transform, size, self.fov)
+        hood = self.camera_mode == "hood"
+        objects, ego_box = _decode_objects(raw, transform, size, self.fov, exclude_ego=not hood, ego_mask=self.ego_mask)
         provider = "/".join(dict.fromkeys((self.segment.provider, self.detect.provider)))
         # Sparse optical flow on forward scenery; ignore sky, HUD and ego body.
         gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (192, 108))[32:63].copy()
@@ -246,15 +268,16 @@ class Perception:
                 if valid.sum() >= 8:
                     motion = float(np.median(np.linalg.norm((moved-points)[valid, 0], axis=1)))
         self.previous_view = gray
-        camera_issue = None
-        if ego_box is None:
-            camera_issue = "ego_geometry_unobserved"
-        else:
-            x1, y1, x2, y2 = ego_box
-            if (x2-x1) > 2.5*(y2-y1) or abs((x1+x2)/2-size[0]/2) > .12*size[0]:
-                camera_issue = "oblique_ego_view"
-        return Scene(road, lines, lane_geometry(road, lines, ego_box),
-                     objects, provider, ms, motion, camera_issue)
+        if hood:
+            return Scene(road, lines, lane_geometry(road, lines, bridge_ego=False), objects,
+                         provider, ms, motion, hood_view_issue(road, ego_box), ego_box,
+                         camera_mode="hood")
+        w, h = size
+        left, top, right, bottom = self.ego_mask
+        body = int(left*w), int(top*h), int(right*w), int(bottom*h)
+        return Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
+                     motion, third_person_issue(road, ego_box, self.ego_mask), ego_box,
+                     ego_mask=self.ego_mask)
 
 
 def overlay(frame, scene, status=""):

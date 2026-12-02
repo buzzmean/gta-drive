@@ -17,10 +17,14 @@ class ScreenReceipts:
         self.ocr = ocr
         self.previous = self.bound = None
         self.seen = set()
-        self.observed_at = None
+        self.observed_at = self.last_read = None
         self.consumed = set()
+        self.bound_at = float('-inf')
 
-    def read(self, frame, mission, now):
+    def read(self, frame, mission, now, *, stopped=True):
+        if mission.stopped:
+            self.previous = None
+            return None
         image = crop(frame, pixels(self.roi, frame.shape))
         rows, _ = self.ocr(image, use_det=False, use_cls=False, use_rec=True)
         matches = []
@@ -30,24 +34,32 @@ class ScreenReceipts:
                 if m and m["id"]:
                     matches.append((stage, m["id"]))
         token = matches[0] if len(matches) == 1 else None
+        if self.last_read is None or not 0 < now-self.last_read <= .6:
+            self.previous = None
+        self.last_read = now
         previous, self.previous = self.previous, token
-        if previous != token:
+        if previous != token or self.observed_at is None:
             self.observed_at = now
         if token is None:
             return None
         stage, identifier = token
         if stage == "accepted":
             if mission.state == State.TAKE_ORDER and mission.phase in ("confirm", "retry"):
-                if previous == token and identifier not in self.seen:
+                if (previous == token and identifier not in self.seen and
+                        mission.since <= self.observed_at <= now and now-self.observed_at <= 1.):
                     self.bound = (identifier, mission.order_id+1)
+                    self.bound_at = now
                     self.seen.add(identifier)
             elif self.bound != (identifier, mission.order_id):
                 self.seen.add(identifier)
             return None
-        if previous == token and self.bound == (identifier, mission.order_id) and token not in self.consumed:
+        expected = ((stage == "picked_up" and mission.state == State.PICKUP)
+                    or (stage == "delivered" and mission.state == State.DRIVE_TO_DROPOFF and mission.phase == "deliver" and stopped))
+        if expected and self.observed_at >= mission.since and previous == token and self.bound == (identifier, mission.order_id) and token not in self.consumed:
             self.consumed.add(token)
             return OrderEvent(mission.order_id, stage, self.observed_at)
         return None
 
-    def accepted(self, next_job):
-        return self.bound is not None and self.bound[1] == next_job
+    def accepted(self, next_job, now=None):
+        return (self.bound is not None and self.bound[1] == next_job
+                and (now is None or 0 <= now-self.bound_at <= 1.))

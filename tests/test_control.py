@@ -267,3 +267,69 @@ def test_two_dropped_digits_do_not_reopen_hypercar_throttle():
             assert history.last_valid == 1
         sample = Sample(captured, speed, history.last_valid, 95., 0, 0, "follow_lane")
         assert "w" not in drive_decision(sample, captured, captured)[0]
+
+
+@pytest.mark.parametrize("reason", ["epoch", "stop", "frame_timeout"])
+def test_async_menu_cancels_before_next_key_on_epoch_change(monkeypatch, reason):
+    from time import monotonic
+    from src.game_input import ActionCancelled, InputWorker
+
+    control = Control.__new__(Control)
+    control.lock, control.done = Lock(), Event()
+    control.active, control.emergency, control.epoch = True, False, 1
+    started, resume = Event(), Event()
+    sent = []
+
+    class PausedMenu:
+        def __init__(self, allowed, config):
+            self.allowed = allowed
+
+        def execute(self, action, frame, origin):
+            sent.append("open")
+            started.set()
+            assert resume.wait(2)
+            if not self.allowed():
+                raise ActionCancelled()
+            sent.append("enter")
+
+    monkeypatch.setattr("src.game_input.GameActions", PausedMenu)
+    worker = InputWorker(control, {})
+    try:
+        worker.valid_until = monotonic()+1
+        worker.start("/cmenu", None, None, control.epoch)
+        assert started.wait(1) and worker.poll() is None
+        if reason == "frame_timeout":
+            worker.cancelled.set()
+            worker.valid_until = monotonic()+1  # fresh producer cannot revive cancelled work
+        elif reason == "stop":
+            control.emergency = True
+        else:
+            control.epoch += 1
+        resume.set()
+        assert worker.pending.result(timeout=1) is False
+        assert worker.poll() is False and sent == ["open"]
+        control.emergency = True
+        assert not control.input_allowed(control.epoch)
+    finally:
+        resume.set()
+        worker.close()
+
+
+def test_stationary_single_speed_spike_is_held():
+    speeds = SpeedHistory()
+    assert speeds.update(0, 0) == 0
+    assert speeds.update(50, .1) == 0 and speeds.last_valid == 0
+    assert 0 <= speeds.update(6, .2) <= 6 and speeds.last_valid == .2
+
+
+@pytest.mark.parametrize("reason,age,target", [("calibrate", 0, 0), ("camera_align", 0, 0),
+                                              ("recovery_stop", 0, 0), ("join_road", .61, 16)])
+def test_stop_sample_releases_active_throttle_on_submission(monkeypatch, reason, age, target):
+    control = Control.__new__(Control)
+    control.lock, control.emergency, control.epoch = Lock(), False, 0
+    control.sample = Sample(0, 5, 0, 16, 0, 0, "join_road")
+    control.held = {"w"}
+    control.apply = Mock()
+    monkeypatch.setattr("src.control.monotonic", lambda: 1+age)
+    control.submit(replace(control.sample, captured=1, target=target, reason=reason))
+    control.apply.assert_called_once_with(set())

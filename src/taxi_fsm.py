@@ -4,6 +4,8 @@ from enum import StrEnum
 
 
 class State(StrEnum):
+    CALIBRATE = "CALIBRATE"
+    COMPLETE = "COMPLETE"
     TAKE_ORDER = "TAKE_ORDER"
     DRIVE_TO_PICKUP = "DRIVE_TO_PICKUP"
     PICKUP = "PICKUP"
@@ -32,7 +34,12 @@ class TaxiFSM:
         self.d = config["driving"]
         self.t = config["timing"]
         self.h = config["hud"]
-        self.state = State.TAKE_ORDER
+        self.state = State.CALIBRATE
+        self.preflight = config["preflight"]
+        self.control_ready = False
+        self.ready_frames = 0
+        self.last_ready = None
+        self.resume_stage = None
         self.phase = "open"
         self.since = 0.
         self.repair_after = self.fuel_after = 0.
@@ -52,7 +59,87 @@ class TaxiFSM:
         self.uturn_after = 0.
         self.order_id = 0
         self.stopped = False
+        self.camera = config["camera"]
+        self.reset_camera()
         self.road_frames = 0
+
+    def invalidate(self):
+        if self.state != State.CALIBRATE:
+            self.resume_stage = (self.state, self.phase)
+            self.state, self.phase = State.CALIBRATE, "check"
+        self.ready_frames = 0
+        self.last_ready = None
+        self.control_ready = False
+        self.last_moving = None
+        self.road_frames = 0
+
+    def stationary_hud(self, hud, speed):
+        return (speed == 0 and hud.health is not None and hud.fuel is not None
+                and hud.health > self.preflight["min_hp"] and hud.fuel > self.preflight["min_fuel"])
+
+    def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready):
+        valid = input_ready and self.stationary_hud(hud, speed) and camera_issue is None
+        if self.last_ready is None or not 0 < now-self.last_ready <= self.preflight["max_gap"]:
+            self.ready_frames = 0
+        self.ready_frames = self.ready_frames+1 if valid else 0
+        self.last_ready = now if valid else None
+        if camera_issue and input_ready and speed == 0 and not hud.dialog_open:
+            return self.camera_guard(camera_issue, now, lane_offset)
+        if self.ready_frames >= self.preflight["frames"]:
+            self.control_ready = True
+            self.reset_camera()
+            state, phase = self.resume_stage or (State.TAKE_ORDER, "open")
+            self.resume_stage = None
+            if state in (State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF) and phase == "open":
+                phase = "JOIN_ROAD"
+            self.enter(state, now, phase)
+        return Intent("calibrate")
+
+    def reset_camera(self):
+        self.camera_phase = "CHECK"
+        self.camera_attempts = self.camera_good_frames = 0
+        self.next_camera_attempt = self.view_ready_at = float("-inf")
+        self.cycle_view_now = False
+
+    def begin_camera_check(self):
+        self.reset_camera()
+        self.camera_phase = "CAMERA_ALIGN"
+
+    def camera_observation_gap(self, now):
+        if self.camera_phase == "CAMERA_ALIGN":
+            self.camera_good_frames = 0
+            self.next_camera_attempt = max(self.next_camera_attempt, now+self.camera["settle_seconds"])
+
+    def camera_guard(self, issue, now, lane_offset=None):
+        self.cycle_view_now = False
+        if self.camera_phase == "FAILED":
+            return Intent("camera_misaligned")
+        if now < self.view_ready_at:
+            return Intent("camera_align")
+        if issue is None:
+            if self.camera_phase == "CAMERA_ALIGN":
+                self.next_camera_attempt = now+self.camera["settle_seconds"]
+                self.camera_good_frames += 1
+                if self.camera_good_frames < 3:
+                    return Intent("camera_align")
+            self.reset_camera()
+            return None
+        self.last_moving = self.behind_since = None
+        self.road_frames = self.camera_good_frames = 0
+        self.camera_phase = "CAMERA_ALIGN"
+        if now < self.next_camera_attempt:
+            return Intent("camera_align")
+        if self.camera_attempts >= self.camera["max_attempts"]:
+            self.camera_phase = "FAILED"
+            return Intent("camera_misaligned")
+        self.camera_attempts += 1
+        self.next_camera_attempt = now+self.camera["settle_seconds"]
+        if self.camera["mode"] == "hood":
+            self.cycle_view_now = True
+            self.view_ready_at = self.next_camera_attempt
+            return Intent("camera_align", "cycle_camera")
+        fine = lane_offset is not None and abs(lane_offset) <= .35
+        return Intent("camera_align", "camera_fine" if fine else "camera_coarse")
 
     def phase_to(self, phase, now, action=None):
         self.phase, self.since = phase, now
@@ -122,10 +209,30 @@ class TaxiFSM:
             return Intent("uturn", turn_direction=self.turn_direction)
         return Intent("drive")
 
-    def update(self, hud, speed, now, *, access_blocked=False, on_road=True, event=None, stop=False, accepted=True):
+    def update(self, hud, speed, now, *, access_blocked=False, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, input_ready=True, fresh=True):
         self.stopped |= stop
         if self.stopped:
+            self.control_ready = False
             return Intent()
+        if self.state == State.COMPLETE:
+            self.resume_stage = None
+            self.state = State.CALIBRATE
+            self.invalidate()
+        ordering = self.state == State.TAKE_ORDER
+        bad_hud = not self.stationary_hud(hud, speed)
+        servicing = (ordering and self.phase == 'open' and self.control_ready and input_ready and speed == 0
+                     and hud.health is not None and hud.fuel is not None and
+                     ((hud.health < self.d['repair_threshold'] and now >= self.repair_after) or
+                      (hud.fuel < self.d['fuel_threshold'] and now >= self.fuel_after)))
+        if not fresh or (self.control_ready and camera_issue) or (ordering and not servicing and
+                (not self.control_ready or bad_hud or not input_ready)):
+            self.invalidate()
+        if not fresh:
+            return Intent("calibrate")
+        if self.state == State.CALIBRATE:
+            return self.calibrate(hud, speed, now, camera_issue, lane_offset, input_ready)
+        if self.camera_phase == "FAILED":
+            return Intent("camera_misaligned")
         confirmed = (event is not None and self.order_id > 0 and event.order_id == self.order_id
                      and self.since <= event.observed <= now and now-event.observed <= 1.)
         stopped = speed is not None and speed <= 1
@@ -152,13 +259,17 @@ class TaxiFSM:
         nav = hud.nav
         visible = nav.gps_angle is not None
         if self.state == State.REFUEL:
+            if self.phase in ("navigate", "queue"):
+                camera_intent = self.camera_guard(camera_issue, now, lane_offset)
+                if camera_intent:
+                    return camera_intent
             return self.refuel(hud, stopped, now)
         if self.state == State.TAKE_ORDER:
             if self.phase in ("confirm", "retry") and visible and not hud.dialog_open and accepted:
                 self.order_id += 1
                 self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
                 self.road_frames = 0
-                return self.drive_intent(nav, on_road, now, speed)
+                return self.camera_guard(camera_issue, now, lane_offset) or self.drive_intent(nav, on_road, now, speed)
             retry_ready = self.phase == "retry" and age >= self.t["empty_order_retry"]
             if (self.phase == "open" or retry_ready) and stopped:
                 return self.phase_to("select_delivery", now, "/cmenu")
@@ -169,11 +280,19 @@ class TaxiFSM:
             if self.phase == "confirm" and age >= self.t["order_retry"]:
                 return self.phase_to("retry", now, "close_menu" if hud.dialog_open else None)
             return Intent()
+        if self.on_delivery_leg or self.phase == "UTURN":
+            camera_intent = self.camera_guard(camera_issue, now, lane_offset)
+            if camera_intent:
+                return camera_intent
         if self.phase == "UTURN":
             if not nav.has_route_line or nav.arrived_at_checkpoint or (visible and abs(nav.gps_angle) < .45):
                 self.phase_to("open", now)
                 self.uturn_after = now + 10.
                 self.was_near = False
+                if not nav.arrived_at_checkpoint:
+                    self.camera_phase = "CAMERA_ALIGN"
+                    self.camera_good_frames = 1
+                    return Intent("camera_align")
             else:
                 return Intent("uturn", turn_direction=self.turn_direction)
         if self.on_delivery_leg:
@@ -190,7 +309,7 @@ class TaxiFSM:
             # A marker leaving the minimap or an interaction timeout is not
             # proof of loading the delivery. Await a scoped stage receipt.
             if confirmed and event.stage == "picked_up":
-                return self.enter(State.DRIVE_TO_DROPOFF, now)
+                return self.enter(State.DRIVE_TO_DROPOFF, now, 'JOIN_ROAD')
             if self.phase == "stop" and stopped:
                 return self.phase_to("wait", now)
             if self.phase == "wait":
@@ -210,7 +329,8 @@ class TaxiFSM:
             self.was_near = nav.near_checkpoint
         if self.phase == "deliver":
             if confirmed and event.stage == "delivered" and stopped:
-                return self.enter(State.TAKE_ORDER, now)
+                self.control_ready = False
+                return self.enter(State.COMPLETE, now)
             return Intent()
         return self.drive_intent(nav, on_road, now, speed)
 

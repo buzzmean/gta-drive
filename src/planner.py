@@ -74,6 +74,8 @@ class TaxiPlanner:
         self.restart_pending = False
         self.reverse_until = self.retry_after = 0.
         self.reverse_steer = 0.
+        self.exit_steer = None
+        self.exit_until = 0.
         self.turn_stalled_since = None
         self.turn_reverse_until = None
 
@@ -119,7 +121,7 @@ class TaxiPlanner:
                 _, columns = np.nonzero(labels == best)
                 x = np.percentile(columns, 30 if self.reverse_steer > 0 else 70)
             steer = float(np.clip(2*(x+.5)/w-1, -.75, .75))
-            limit = 20. if abs(steer) > .20 else 24.
+            limit = min(12., self.d["yard_speed"]) if abs(steer) > .20 else self.d["yard_speed"]
             return Motion(min(limit, self.d["max_speed"]), steer, "join_road")
         return Motion(reason="join_road_search")
 
@@ -172,8 +174,9 @@ class TaxiPlanner:
             self.turn_reverse_until = now
         return Motion(min(14., self.d["max_speed"]), direction, "uturn_forward", True)
 
-    def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True):
+    def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True, speed_estimated=False):
         if intent.motion == "uturn":
+            self.exit_until = 0.
             self.unbraked_at = None
             self.slow_since = None
             self.restart_pending = False
@@ -181,6 +184,7 @@ class TaxiPlanner:
             return self.uturn(scene, intent.turn_direction, speed, now, hud.nav.gps_angle)
         self.turn_stalled_since = self.turn_reverse_until = None
         if intent.motion == "stop" or speed is None:
+            self.exit_until = 0.
             self.unbraked_at = None
             self.slow_since = None
             self.restart_pending = False
@@ -218,15 +222,41 @@ class TaxiPlanner:
 
         road = scene.drivable_area
         h, w = road.shape
-        center = intent.pump_x if intent.motion == "pump" else (scene.lane.center[0]/w if scene.lane else .5)
         nearby = [obj for obj in scene.objects if obj.name != "traffic light"
                   and obj.distance <= self.d["lookahead_m"]]
+        if (intent.motion in ("join_road", "drive") and self.reverse_until <= now < self.retry_after
+                and motion.target > 0 and recovery_enabled):
+            if self.exit_steer is None and speed < 3:
+                # Only pick a side with pavement on the near approach. A confirmed
+                # route breaks the tie when either side is accessible.
+                options = []
+                for sign, side in ((-1, slice(int(.18*w), w//2)), (1, slice(w//2, int(.82*w)))):
+                    patch = road[int(.50*h):int(.75*h), side]
+                    coverage = np.count_nonzero(patch)/max(1, patch.size)
+                    obstructed = any(obj.distance <= self.d["stop_distance_m"]
+                                     and obj.box[0] < side.stop and obj.box[0]+obj.box[2] > side.start
+                                     for obj in nearby)
+                    if coverage >= .25 and not obstructed:
+                        gps = hud.nav.gps_angle if hud.nav.has_route_line else None
+                        preference = gps if gps is not None and abs(gps) >= .35 else -self.reverse_steer
+                        options.append((coverage + .12*sign*preference, sign))
+                if options:
+                    self.exit_steer = .75 * max(options)[1]
+                    self.exit_until = now + self.d["exit_turn_seconds"]
+            if now < self.exit_until and self.exit_steer is not None:
+                side = slice(int(.18*w), w//2) if self.exit_steer < 0 else slice(w//2, int(.82*w))
+                patch = road[int(.50*h):int(.75*h), side]
+                if patch.size and np.count_nonzero(patch) >= .25*patch.size:
+                    motion = Motion(min(12., motion.target), self.exit_steer, "exit_forward")
+                else:
+                    motion = Motion(reason="exit_wait")
+        center = intent.pump_x if intent.motion == "pump" else (scene.lane.center[0]/w if scene.lane else .5)
         def in_path(obj, x):
             left, _, width, _ = obj.box
             return left/w < x+self.d["corridor_half_width"] and (left+width)/w > x-self.d["corridor_half_width"]
 
         blockers = [obj for obj in nearby if in_path(obj, center)]
-        if motion.reason == "join_road" or (motion.reason == "navigate" and now < self.retry_after):
+        if motion.reason in ("join_road", "exit_forward") or (motion.reason == "navigate" and now < self.retry_after):
             destination = .5 + motion.steer/2
             blockers = [obj for obj in nearby
                         if obj.box[0]/w < max(.5, destination)+self.d["corridor_half_width"]
@@ -250,7 +280,7 @@ class TaxiPlanner:
             nearest = min(blockers, key=lambda o: o.distance)
             speed_limit = max(0., 2*(nearest.distance-self.d["stop_distance_m"]))
             motion = Motion(min(motion.target, speed_limit), motion.steer, "obstacle")
-            if (scene.lane and intent.motion == "drive" and all(o.name != "person" for o in nearby)
+            if (now >= self.exit_until and scene.lane and intent.motion == "drive" and all(o.name != "person" for o in nearby)
                     and nearest.distance > self.d["stop_distance_m"]):
                 for direction in (1, -1):
                     alt = center + direction*self.d["pass_offset"]
@@ -297,6 +327,8 @@ class TaxiPlanner:
             stalled = self.slow_since is not None and now-self.slow_since > self.d["stuck_seconds"]
             blocked = any(o.distance <= self.d["stop_distance_m"] for o in blockers)
             if impact or stalled or blocked or motion.reason in ("join_road_search", "lane_lost"):
+                self.exit_steer = None
+                self.exit_until = 0.
                 self.reverse_steer = self.reverse_direction(road, nearby)
                 self.slow_since = None
                 if stalled or impact:
@@ -305,4 +337,5 @@ class TaxiPlanner:
                 self.reverse_until = now+self.d["reverse_seconds"]
                 self.retry_after = self.reverse_until+self.d["recovery_cooldown"]
                 return Motion(0, self.reverse_steer, "stuck_reverse", clear, self.reverse_until)
-        return Motion(motion.target, motion.steer, motion.reason, clear)
+        target = min(14., motion.target) if speed_estimated else motion.target
+        return Motion(target, motion.steer, motion.reason, clear)

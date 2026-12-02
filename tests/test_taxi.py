@@ -34,7 +34,7 @@ def test_complete_order(config, on_foot):
     assert f.update(IDLE, 0, .8).action == "menu_enter"
     f.update(ROAD, 0, 3)
     assert f.state == State.DRIVE_TO_PICKUP
-    assert f.update(ROAD, 40, 4).motion == "drive"
+    assert f.update(ROAD, 40, 4).motion == "join_road"
     assert f.update(ZONE, 12, 5).motion == "stop"
     assert f.state == State.PICKUP
     f.update(ZONE, 0, 6)
@@ -79,7 +79,7 @@ def test_same_gps_immediately_confirms_delivery(config, angle):
     assert f.update(hud, 0, 2).action == "menu_enter"
     assert f.update(hud, 0, 2.001).action is None
     assert f.state == State.TAKE_ORDER
-    assert f.update(replace(hud, dialog_open=False), 0, 2.01) == Intent("drive")
+    assert f.update(replace(hud, dialog_open=False), 0, 2.01) == Intent("join_road")
     assert f.state == State.DRIVE_TO_PICKUP
 
 
@@ -492,6 +492,66 @@ def test_detected_and_invisible_obstructions(config, mode):
     assert step(.25, 2).action is None
 
 
+@pytest.mark.parametrize("estimated,limit", [(False, 16), (True, 14)])
+def test_yard_target_with_confirmed_or_estimated_speed(config, estimated, limit):
+    p = TaxiPlanner(config)
+    road = np.ones((100, 200), np.uint8)
+    scene = Scene(road, road*0, None, [], "CPU", 1)
+    def step(speed):
+        return p.decide(scene, ROAD, Intent("join_road"), speed, 0, speed_estimated=estimated)
+    assert step(6).target == limit
+    road[:, :110] = 0
+    assert 0 < step(6).target <= 14
+    assert step(None).target == 0
+
+
+def test_soft_forward_exit_holds_direction_despite_gps_jitter(config):
+    p = TaxiPlanner(config)
+    road = np.ones((100, 200), np.uint8)
+    scene = Scene(road, road*0, None, [], "CPU", 1)
+    def step(t, gps):
+        hud = replace(ROAD, nav=replace(ROAD.nav, gps_angle=gps))
+        return p.decide(scene, hud, Intent("join_road"), 1, t)
+    step(0, .8)
+    assert step(1.21, .8).action == "engine"
+    reverse = step(1.3, .8)
+    start = reverse.reverse_until
+    assert step(start-.01, .8).reason == "stuck_reverse"
+    for delta, gps in [(0, .8), (.2, -.9), (.7, .1), (1.39, -.8)]:
+        t = start+delta
+        forward = step(t, gps)
+        assert forward.reason == "exit_forward" and forward.steer >= .6 and 0 < forward.target <= 14
+        sample = Sample(t, 1, t, forward.target, forward.steer, None, forward.reason)
+        for analog in (False, True):
+            assert drive_decision(sample, t, t, analog)[0] == {"w", "d"}
+            assert drive_decision(sample, t+.14, t, analog)[0] == {"d"}
+    assert step(start+1.41, -.8).reason == "join_road"
+
+
+def test_stuck_reverse_survives_inference_delay_and_one_missing_reading(monkeypatch):
+    from threading import Lock
+    from src.control import BrakeGuard
+    sample = Sample(10.3, 2, 10., 0, -.8, None, "stuck_reverse", reverse_until=11.1)
+    ctl = Control.__new__(Control)
+    ctl.sample, ctl.lock, ctl.held = sample, Lock(), set()
+    ctl.brake_guard, ctl.brake_reading = BrakeGuard(), None
+    ctl.device = Mock()
+    clock = [10.]
+    monkeypatch.setattr("src.control.monotonic", lambda: clock[0])
+    ctl.observe_speed(2, 10.)
+    clock[0] = 10.4
+    ctl.observe_speed(None, 10.3)
+    keys, _ = drive_decision(sample, clock[0], 9.)
+    assert keys == {"reverse", "a"} and ctl.reverse_allowed(sample, clock[0])
+    ctl.apply(keys)
+    clock[0] = 10.5
+    ctl.observe_speed(5, 10.5)
+    assert not ctl.held and not ctl.reverse_allowed(sample, clock[0])
+    assert "reverse" not in drive_decision(sample, 10.81, 9.)[0]
+    fresh = replace(sample, captured=11., last_valid=11.)
+    assert "reverse" not in drive_decision(fresh, 11.1, 9.)[0]
+
+
 def test_straight_cruise_with_target_behind(config):
     p = TaxiPlanner(config)
     road = np.ones((100, 200), np.uint8)
@@ -613,7 +673,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config):
     assert [c.args[0] for c in actions.execute.call_args_list] == ["/cmenu", "select_delivery", "menu_enter"]
     last = driver.submit.call_args.args[0]
     assert last.taxi_state == "DRIVE_TO_PICKUP" and last.target > 0 and last.backend == "SendInput"
-    assert last.steering > 0 and last.lane == 0
+    assert last.reason == "join_road" and last.steering == last.lane == 0 and last.target <= 16
 
 
 def test_repair_during_station_queue(config):

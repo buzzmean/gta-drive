@@ -30,6 +30,8 @@
     "min_pass_road": 0.65,
     "turn_slowdown": 0.72,
     "stuck_seconds": 1.2,
+    "yard_speed": 16,
+    "exit_turn_seconds": 1.4,
     "reverse_seconds": 1.1,
     "recovery_cooldown": 5,
     "reverse_limit": 5,

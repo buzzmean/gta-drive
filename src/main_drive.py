@@ -153,7 +153,7 @@ def main(argv=None):
                 red = any(obj.name == "traffic light" and obj.distance <= cfg["driving"]["lookahead_m"]
                           and red_signal(frame, obj.box) for obj in scene.objects)
                 motion = planner.decide(scene, instruments, intent, speed, captured, red,
-                                        recovery_enabled=mission.on_delivery_leg)
+                                        recovery_enabled=mission.on_delivery_leg, speed_estimated=reading is None)
                 if motion.reason != "lane_lost":
                     lane_missing_since = None
                 elif lane_missing_since is None:

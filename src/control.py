@@ -105,20 +105,23 @@ def drive_decision(sample, now, epoch, analog=False):
     elapsed = now - epoch
     if sample.captured < epoch:
         return RELEASED, "waiting_frame" if elapsed <= SPEED_HOLD_SECONDS else "frame_timeout"
-    if now > sample.captured + .6:
+    frame_ttl = SPEED_HOLD_SECONDS if sample.reason == "stuck_reverse" else .6
+    if now > sample.captured + frame_ttl:
         return RELEASED, "frame_timeout"
     if (sample.reason == "lane_lost" and sample.lane_missing_since is not None
             and now <= sample.lane_missing_since + .5):
         return RELEASED, "lane_grace"
     fresh = sample.last_valid == sample.captured and now <= sample.captured + BRAKE_READING_TTL
     if sample.reason in ("stuck_reverse", "uturn_reverse"):
-        if fresh and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
+        recent = speed is not None if sample.reason == "stuck_reverse" else fresh
+        if recent and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
             return {"reverse", "d" if sample.steering > 0 else "a"}, sample.reason
         return RELEASED, "recovery_stop"
-    pulse_time = elapsed if not analog or sample.reason == "uturn_forward" else 0.
+    held_turn = sample.reason in ("uturn_forward", "exit_forward")
+    pulse_time = elapsed if not analog or held_turn else 0.
     keys = keys_for(speed, sample.target, sample.steering, pulse_time,
                     lane_offset=sample.steering if sample.taxi_state else sample.lane, fresh=fresh)
-    if sample.reason == "uturn_forward" and speed is not None:
+    if held_turn and speed is not None:
         keys.add("d" if sample.steering > 0 else "a")
     if speed is None:
         if sample.last_valid == float("-inf") and elapsed <= SPEED_HOLD_SECONDS:
@@ -160,6 +163,8 @@ class Control(AbstractContextManager):
         self.brake_reading = None
         self.brake_guard = BrakeGuard()
         self.brake_stamp = float("-inf")
+        self.reverse_reading = None
+        self.reverse_stamp = float("-inf")
         self.listener = keyboard.Listener(on_press=self.press, on_release=self.release)
         self.worker = Thread(target=self.loop, daemon=True)
 
@@ -201,15 +206,24 @@ class Control(AbstractContextManager):
                 and self.brake_guard.allowed(now)
                 and now <= self.brake_stamp + BRAKE_READING_TTL)
 
+    def reverse_allowed(self, sample, now):
+        if sample.reason != "stuck_reverse":
+            return (self.brake_reading is not None and self.brake_reading < sample.reverse_limit
+                    and now <= self.brake_stamp + BRAKE_READING_TTL)
+        return (self.reverse_reading is not None and self.reverse_reading < sample.reverse_limit
+                and now <= self.reverse_stamp + SPEED_HOLD_SECONDS and now < sample.reverse_until)
+
     def observe_speed(self, reading, captured):
         # Revoke S before running the slower scene inference for this frame.
         with self.lock:
             now = monotonic()
             self.brake_guard.observe(reading, self.brake_reading, captured, now)
             self.brake_reading, self.brake_stamp = reading, captured
+            if reading is not None:
+                self.reverse_reading, self.reverse_stamp = reading, captured
             if "s" in self.held and not self.brake_allowed(now):
                 self.apply(self.held - {"s"})
-            if "reverse" in self.held and (reading is None or reading >= self.sample.reverse_limit):
+            if "reverse" in self.held and not self.reverse_allowed(self.sample, now):
                 self.apply(RELEASED)
 
     def press(self, key):
@@ -250,8 +264,7 @@ class Control(AbstractContextManager):
                             self.done.set()
                     elif self.active:
                         keys, reason = drive_decision(sample, now, self.epoch, analog=self.gamepad is not None)
-                        if "reverse" in keys and (self.brake_reading is None or
-                                self.brake_reading >= sample.reverse_limit or now > self.brake_stamp + BRAKE_READING_TTL):
+                        if "reverse" in keys and not self.reverse_allowed(sample, now):
                             keys, reason = RELEASED, "recovery_stop"
                         if "s" in keys and (not self.brake_allowed(now) or
                                 (sample.target > 0 and self.brake_reading <= sample.target + 10)):

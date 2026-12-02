@@ -30,6 +30,9 @@ def load_config(path=DEFAULT_CONFIG):
         if not (0 <= x <= 1 and 0 <= y <= 1):
             raise ValueError("Invalid normalized point")
     d = config["driving"]
+    if not (0 < d.setdefault("yard_speed", 16) <= 18 and
+            1.2 <= d.setdefault("exit_turn_seconds", 1.4) <= 1.6):
+        raise ValueError("Invalid yard speed or exit turn duration")
     if not (0 < d["urgent_fuel"] <= d["fuel_threshold"] < d["full_fuel"] <= 1
             and 0 < d["repair_threshold"] <= 1 and 0 < d["max_speed"] <= 400):
         raise ValueError("Invalid driving thresholds")

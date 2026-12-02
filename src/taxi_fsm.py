@@ -141,7 +141,8 @@ class TaxiFSM:
             return self.refuel(hud, stopped, now)
         if self.state == State.TAKE_ORDER:
             if self.phase in ("confirm", "retry") and visible and not hud.dialog_open:
-                self.enter(State.DRIVE_TO_PICKUP, now)
+                self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
+                self.road_frames = 0
                 return self.drive_intent(nav, on_road, now, speed)
             retry_ready = self.phase == "retry" and age >= self.t["empty_order_retry"]
             if (self.phase == "open" or retry_ready) and stopped:

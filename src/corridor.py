@@ -342,7 +342,7 @@ def appearance_supported_pavement(frame, road, mask=DEFAULT_EGO_MASK):
     if seeds.sum() < .008*raw.size:
         return None
     colour = np.median(lab[seeds], axis=0)
-    similar = (np.abs(lab.astype(np.float32)-colour) < (18, 6, 6)).all(axis=2) & neutral
+    similar = (np.abs(lab.astype(np.float32)-colour) < (35, 6, 6)).all(axis=2) & neutral
     # HUD and the ego body cannot connect separated patches.
     similar[:round(.24*270)] = False
     similar[:, :round(.16*480)] = False

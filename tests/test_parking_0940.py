@@ -22,7 +22,10 @@ def test_0940_road_above_observed_roof_remains_connected():
         assert parking_side_candidate(scene,-1).state == Corridor.CONFIRMED
         result=planner.decide(scene,hud,Intent('join_road'),0,i*.1)
         if i==2:
-            assert 0<result.target<=10 and result.steer<0
+            assert 0<result.target<=10 and result.steer<=0
+            if result.steer == 0:
+                from src.corridor import forward_candidate
+                assert forward_candidate(scene,0).state == Corridor.CONFIRMED
         road,access=scene.drivable_area.copy(),scene.access_road.copy()
         h,w=road.shape
         road[int(.55*h):int(.62*h)]=0

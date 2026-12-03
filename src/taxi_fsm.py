@@ -223,14 +223,15 @@ class TaxiFSM:
             return Intent("camera_align")
         if self.camera_attempts >= self.camera["max_attempts"]:
             self.camera_phase = "FAILED"
-            return Intent("camera_misaligned")
+            return self.pause("camera_misaligned")
         self.camera_attempts += 1
         self.next_camera_attempt = now+self.camera["settle_seconds"]
         if self.camera["mode"] == "hood":
             self.cycle_view_now = True
             self.view_ready_at = self.next_camera_attempt
             return Intent("camera_align", "cycle_camera")
-        fine = lane_offset is not None and abs(lane_offset) <= .35
+        fine = (issue not in ("oblique_ego_view", "rear_lights_unconfirmed")
+                and lane_offset is not None and abs(lane_offset) <= .35)
         return Intent("camera_align", "camera_fine" if fine else "camera_coarse")
 
     def phase_to(self, phase, now, action=None):

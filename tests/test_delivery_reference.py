@@ -84,7 +84,11 @@ def test_manual_delivery_dvr_0450():
     times = [0, .1, .2, .7, 1.2, 3.8, 4, 4.2, 10, 10.2, 10.4,
              123, 124.5, 125, 125.6, 125.8, 126, 185, 188, 189.3]
     times.extend(189.8+i*.1 for i in range(57))
-    rows = list(replay(path, times))
+    # The manual recording supplies its own camera moves. This regression
+    # tests receipts and the delivery stages independently of camera actuation.
+    cfg = load_config()
+    cfg["camera"]["auto_align"] = False
+    rows = list(replay(path, times, config=cfg))
     assert all(r["adapter"] == "dry-run" and not r["applied"] for r in rows)
     assert rows[times.index(123)]["destination"]["metres"] == 37
     assert rows[times.index(125)]["destination"]["metres"] == 3
@@ -101,7 +105,11 @@ def test_highway_dvr_044108_does_not_authorize_an_exit():
     if not path.exists():
         pytest.skip("04:40:37 incident DVR unavailable")
     times = [11.8+i*.2 for i in range(44)]
-    rows = list(replay(path, times))
+    # The manual recording supplies its own camera moves. This regression
+    # tests receipts and the delivery stages independently of camera actuation.
+    cfg = load_config()
+    cfg["camera"]["auto_align"] = False
+    rows = list(replay(path, times, config=cfg))
     assert any(r["state"] == "DRIVE_TO_PICKUP" for r in rows)
     assert all(r["state"] != "PICKUP" and r["action"] != "exit_enter"
                and r["paid_orders"] == 0 and not r["applied"] for r in rows)

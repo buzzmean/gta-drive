@@ -274,7 +274,7 @@ def main(argv=None):
                     control.submit(sample)
                     continue
                 worker.valid_until = captured + .6
-                if pending is not None and not turning and ((ai.auto_align and scene.camera_issue) or
+                if pending is not None and not turning and pending[0] != "close_chat" and ((ai.auto_align and scene.camera_issue) or
                         (mission.state == State.TAKE_ORDER and not mission.stationary_hud(instruments, reading))):
                     worker.cancelled.set()
                     mission.invalidate()

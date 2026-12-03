@@ -60,16 +60,17 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError("Invalid preflight settings")
     camera = config.setdefault("camera", {})
     camera.setdefault("mode", "third_person")
-    camera.setdefault("auto_align", False)
-    camera.setdefault("require_taillights", False)
-    if any(type(camera[key]) is not bool for key in ("auto_align", "require_taillights")):
+    camera.setdefault("auto_align", True)
+    camera.setdefault("require_taillights", True)
+    camera.setdefault("strict_corridor", False)
+    if any(type(camera[key]) is not bool for key in ("auto_align", "require_taillights", "strict_corridor")):
         raise ValueError("Camera switches must be booleans")
     left, top, right, bottom = camera.setdefault("ego_mask_xyxy", DEFAULT_EGO_MASK)
     if not (0 < left < .5 < right < 1 and .36 <= top < bottom <= 1):
         raise ValueError("Invalid camera ego_mask_xyxy")
     camera.setdefault("coarse_dx", 480)
     camera.setdefault("fine_dx", 135)
-    camera.setdefault("max_attempts", 16 if camera["mode"] == "third_person" else 5)
+    camera.setdefault("max_attempts", 24 if camera["mode"] == "third_person" else 5)
     camera.setdefault("settle_seconds", .5)
     if not (camera["mode"] in ("hood", "third_person")
             and type(camera["max_attempts"]) is int and 1 <= camera["max_attempts"] <= 32

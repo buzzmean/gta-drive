@@ -12,11 +12,11 @@
     "profile": "amazing_0450"
   },
   "camera": {
-    "mode": "third_person", "auto_align": false, "require_taillights": false,
+    "mode": "third_person", "auto_align": true, "require_taillights": true, "strict_corridor": false,
     "ego_mask_xyxy": [0.37, 0.42, 0.65, 0.84],
     "coarse_dx": 480,
     "fine_dx": 135,
-    "max_attempts": 16,
+    "max_attempts": 24,
     "settle_seconds": 0.5
   },
   "roi_format": "xyxy",

@@ -74,7 +74,10 @@ def replay(path, times=None, *, config=None):
             intent = mission.update(hud, speed if speeds.last_valid == t else None, t,
                                     on_road=planner.on_road(scene), event=event,
                                     accepted=receipts is not None and receipts.accepted(mission.order_id+1, t),
-                                    fresh=monotonic()-captured <= .6,
+                                    # Offline inference does not age the video frame.
+                                    # Freshness and gaps use the media clock t;
+                                    # live deadlines remain in main_drive/Control.
+                                    fresh=True,
                                     camera_issue=scene.camera_issue,
                                     lane_offset=scene.lane.lane_offset if scene.lane else None)
             red = any(o.name == "traffic light" and red_signal(frame, o.box) for o in scene.objects)

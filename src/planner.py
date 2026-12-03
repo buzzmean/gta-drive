@@ -71,7 +71,7 @@ class Motion:
 
 class TaxiPlanner:
     def __init__(self, config):
-        self.auto_align = config["camera"]["auto_align"]
+        self.strict_corridor = config["camera"].get("strict_corridor", False)
         self.d = config["driving"]
         self.reset()
 
@@ -161,7 +161,7 @@ class TaxiPlanner:
         if self.last_decision is not None and not 0 <= now-self.last_decision <= .6:
             self.demand_since = None
         self.last_decision = now
-        candidates = [(evaluate(scene, d) if self.auto_align else forward_candidate(scene, d, self.d["lookahead_m"]))
+        candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
                       for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
@@ -181,7 +181,7 @@ class TaxiPlanner:
         if intent.motion in ("low_hp", "damage_stop", "fuel_critical", "fuel_low_after_order",
                              "window_lost", "stuck_unrecoverable", "no_progress_timeout", "camera_align", "camera_misaligned", "input_pending", "calibrate"):
             return stop(intent.motion)
-        if self.auto_align and scene.camera_misaligned and intent.motion != "stop":
+        if scene.camera_misaligned and intent.motion != "stop":
             return stop("camera_misaligned")
         if intent.motion == "stop" or speed is None:
             return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
@@ -205,7 +205,7 @@ class TaxiPlanner:
             desired = 2*intent.pump_x-1
         elif nav.has_route_line and nav.gps_angle is not None:
             desired = nav.gps_angle
-        elif self.auto_align and mode == "drive" and nav.gps_angle is None:
+        elif self.strict_corridor and mode == "drive" and nav.gps_angle is None:
             return stop("gps_lost")
 
         # A failed corridor remains excluded through missing observations,
@@ -333,7 +333,7 @@ class TaxiPlanner:
             self.choice = 0
         if fork and route_side in available and (self.choice == 0 or self.choice not in available):
             available.intersection_update({route_side})
-        if not self.auto_align and 0 in available and not fork and following:
+        if not self.strict_corridor and 0 in available and not fork and following:
             self.choice = 0
         if self.choice not in available:
             aim = offset if following and not fork else desired
@@ -343,7 +343,7 @@ class TaxiPlanner:
                 self.confirmations = 0
             self.choice = None
             self.confirmations += 1
-            if self.auto_align and self.confirmations < 3:
+            if self.strict_corridor and self.confirmations < 3:
                 self.diagnostics["reason"] = "confirming_exit"
                 return Motion(reason="confirming_exit")
             self.choice = preferred

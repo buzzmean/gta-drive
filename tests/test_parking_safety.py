@@ -17,8 +17,44 @@ from src.taxi_fsm import Intent
 
 def aligned_config():
     cfg = load_config()
-    cfg["camera"].update(auto_align=True, require_taillights=True)
+    cfg["camera"].update(auto_align=True, require_taillights=True, strict_corridor=True)
     return cfg
+
+
+def test_live_side_view_requests_alignment_before_order():
+    import cv2
+    from src.ai_perception import Perception
+    from src.taxi_fsm import State, TaxiFSM
+    root = Path(__file__).resolve().parents[1]
+    frame = cv2.imread(str(root / "tests/fixtures/camera_side_0538.jpg"))
+    assert frame is not None
+    cfg = load_config()
+    ai = Perception(root / "models", cpu=True)
+    ai.auto_align = cfg["camera"]["auto_align"]
+    ai.require_taillights = cfg["camera"]["require_taillights"]
+    ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
+    scene = ai.analyze(frame)
+    assert scene.camera_misaligned
+    mission = TaxiFSM(cfg)
+    intent = mission.update(HUD(.89, .91, Navigation()), 0, 0,
+                            camera_issue=scene.camera_issue,
+                            lane_offset=scene.lane.lane_offset if scene.lane else None)
+    assert mission.state == State.CALIBRATE
+    assert intent.motion == "camera_align" and intent.action == "camera_coarse"
+
+
+def test_camera_budget_latches_pause_and_preserves_delivery():
+    from src.taxi_fsm import State, TaxiFSM
+    cfg = load_config()
+    cfg["camera"]["max_attempts"] = 2
+    mission = TaxiFSM(cfg)
+    mission.order_id = 4
+    mission.enter(State.DRIVE_TO_DROPOFF, 0)
+    for now in (0, .6):
+        assert mission.camera_guard("oblique_ego_view", now, .02).action == "camera_coarse"
+    assert mission.camera_guard("oblique_ego_view", 1.2).motion == "camera_misaligned"
+    assert mission.state == State.PAUSED
+    assert mission.order_id == 4 and mission.resume_stage[0] == State.DRIVE_TO_DROPOFF
 
 
 def observation():
@@ -88,10 +124,10 @@ def test_recorded_parking_episodes(monkeypatch):
     assert [r["media_s"] for r in rows] == [i/2 for i in range(28, 59)]
     requests = [r for r in rows if r["action"] in ("camera_fine", "camera_coarse")]
     camera = aligned_config()["camera"]
-    assert (camera["mode"], camera["max_attempts"], camera["settle_seconds"]) == ("third_person", 16, .5)
+    assert (camera["mode"], camera["max_attempts"], camera["settle_seconds"]) == ("third_person", 24, .5)
     assert 0 < len(requests) <= camera["max_attempts"]
     assert all(r["state"] in ("CALIBRATE", "PAUSED") and not r["control_ready"] and r["action"] != "/cmenu" for r in rows)
-    assert all(r["state"] == "CALIBRATE" and r["reason"] != "damage_stop" for r in rows)
+    assert all(r["state"] in ("CALIBRATE", "PAUSED") and r["reason"] != "damage_stop" for r in rows)
     assert all(r["camera_misaligned"] and r["corridor"]["state"] == "UNKNOWN" for r in rows)
     for episode in (rows[:12], rows[12:]):
         assert all(r["applied"] == [] and r["adapter"] == "dry-run" for r in episode)
@@ -327,7 +363,7 @@ def test_two_stage_camera_uses_relative_mouse_only(monkeypatch, lane, action, dx
     from src.taxi_fsm import TaxiFSM
     cfg = aligned_config()
     mission = TaxiFSM(cfg)
-    assert mission.camera_guard("oblique_ego_view", 0., lane).action == action
+    assert mission.camera_guard("forward_pavement_unconfirmed", 0., lane).action == action
     inputs = GameActions(lambda: True, cfg)
     packets = []
     inputs._send = lambda event: packets.append((event.value.mi.dx, event.value.mi.dy, event.value.mi.dwFlags))
@@ -379,7 +415,7 @@ def test_failed_preflight_requires_new_consecutive_samples(failure):
     out = mission.update(hud, None if failure == "speed" else 0, t,
                          camera_issue="oblique_ego_view" if failure == "camera" else None,
                          fresh=failure != "timeout", input_ready=failure != "busy")
-    if failure in ("camera", "fuel", "hp"):
+    if failure in ("fuel", "hp"):
         assert mission.control_ready and out.action == "/cmenu"
         return
     assert out.action != "/cmenu" and not mission.control_ready and mission.state == State.CALIBRATE
@@ -420,7 +456,7 @@ def test_centered_calibration_waits_through_expired_interval():
     mission = TaxiFSM(aligned_config())
     def tick(t, issue=None):
         return mission.update(HUD_ROUTE, 0, t, camera_issue=issue, lane_offset=-.06)
-    assert tick(0, "oblique_ego_view").action == "camera_fine"
+    assert tick(0, "oblique_ego_view").action == "camera_coarse"
     assert tick(.48).action is None and mission.ready_frames == 1
     assert tick(.51, "oblique_ego_view").action is None and mission.ready_frames == 0
     for i, t in enumerate((.58, .98, 1.4), 1):
@@ -476,15 +512,15 @@ def test_stationary_start_0324_reads_all_gauges_and_calibrates():
     assert rows[2]["state"] == "TAKE_ORDER" and rows[2]["action"] == "/cmenu"
 
 
-def test_stationary_start_0335_background_changes_do_not_block_order():
+def test_stationary_start_0335_front_view_requires_alignment():
     from src.replay_parking import replay
     path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 03.35.43.27.DVR.mp4"
     if not path.is_file():
         pytest.skip("Optional 03:35 parking DVR unavailable")
     rows = list(replay(path, [0., .1, .2, .7, 1.2, 1.3]))
-    assert [row["action"] for row in rows[:3]] == [None, None, "/cmenu"]
-    assert rows[2]["state"] == "TAKE_ORDER"
-    assert all(row["speed"] == 0 and row["camera_attempt"] == 0 for row in rows)
+    assert rows[0]["action"] == "camera_coarse"
+    assert all(row["state"] == "CALIBRATE" and row["target"] == 0 for row in rows)
+    assert all(row["speed"] == 0 and row["camera_misaligned"] for row in rows)
     assert rows[-1]["target"] == 0 and not rows[-1]["has_route_line"]
 
 

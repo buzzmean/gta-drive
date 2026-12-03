@@ -437,7 +437,7 @@ def test_join_hold_requires_two_seconds_and_consecutive_moving_frames(config):
 
 @pytest.mark.parametrize("mode", ["join_road", "drive"])
 def test_weak_distant_and_side_pavement(config, mode):
-    config["camera"]["auto_align"] = True
+    config["camera"]["strict_corridor"] = True
     p = TaxiPlanner(config)
     road = np.zeros((100, 200), np.uint8)
     scene = Scene(road, road*0, None, [], "CPU", 1)
@@ -558,8 +558,8 @@ def test_uturn_trigger_alignment_and_cooldown(config, leg, sign):
     turn = step(6.51, sign)
     assert f.phase == "UTURN" and turn.turn_direction == sign
     assert step(6.6, -.45*sign) == turn
-    assert step(7, .44*sign).motion == "drive"
-    assert step(7.1, .44*sign).motion == "drive"
+    assert step(7, .44*sign).motion == "camera_align"
+    assert step(7.1, .44*sign).motion == "camera_align"
     assert step(7.2, .44*sign).motion == "drive"
     assert f.state == leg and f.phase == "open"
     assert step(8, sign).motion == step(16.99, sign).motion == "drive"
@@ -670,7 +670,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
         issued.append(action)
         if action == "/cmenu":
             sleep(.8)  # longer than the independent input watchdog's lease
-        if action == "camera_fine":
+        if action in ("camera_fine", "camera_coarse"):
             sleep(.75)
             turns.append(True)
     actions = Mock()
@@ -678,7 +678,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     monkeypatch.setattr(game_input, "GameActions", lambda *args: actions)
     log = tmp_path / "ticks.jsonl"
     drive.main(["--tick-log", str(log)])
-    assert issued == ["/cmenu", "select_delivery", "menu_enter"]
+    assert issued == ["camera_coarse", "/cmenu", "select_delivery", "menu_enter"]
     assert sum(sample.reason == "input_pending" for sample in samples) >= 5
     for previous, current in zip(samples, samples[1:]):
         assert drive_decision(previous, current.captured, 0)[1] != "frame_timeout"
@@ -858,7 +858,7 @@ def test_game_ui_chat_and_speedometer_anchors():
 def test_full_delivery_using_minimap_without_receipts(config):
     f = TaxiFSM(config)
     for i, expected in enumerate([None, None, "/cmenu"]):
-        assert f.update(IDLE, 0, i*.1, camera_issue="oblique_ego_view").action == expected
+        assert f.update(IDLE, 0, i*.1).action == expected
     assert f.update(IDLE, 0, .7).action == "select_delivery"
     assert f.update(IDLE, 0, 1.2).action == "menu_enter"
     assert f.update(ROAD, 0, 1.3).motion == "join_road"

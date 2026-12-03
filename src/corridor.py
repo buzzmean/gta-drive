@@ -220,7 +220,7 @@ def curved_pavement(scene, direction, reach=1.):
     return False
 
 
-def forward_candidate(scene, direction):
+def forward_candidate(scene, direction, lookahead_m=35.):
     """Sample visible pavement above the configured body mask."""
     road = scene.drivable_area
     h, w = road.shape
@@ -229,12 +229,24 @@ def forward_candidate(scene, direction):
     left, right = center-.095, center+.095
     for obj in scene.objects:
         x, y, width, height = obj.box
-        if (obj.name != "traffic light" and y/h < .82 and (y+height)/h >= roof-.12
+        if (obj.name != "traffic light" and obj.distance <= lookahead_m and y/h < .82 and (y+height)/h >= roof-.12
                 and x/w < right and (x+width)/w > left):
             return Candidate(direction, Corridor.BLOCKED, obj.name)
     visible = road[int((roof-.12)*h):int(roof*h), int(left*w):int(right*w)]
     if visible.size and visible.mean() >= .30:
         return Candidate(direction, Corridor.CONFIRMED, "visible_asphalt")
+    if direction == 0 and scene.lane and abs(scene.lane.lane_offset) <= .25:
+        # The hood can hide the bottom of the rectangular search band. Check
+        # overlapping slices of the lane still visible immediately above it.
+        lane_x = scene.lane.center[0]/w
+        for fraction in np.linspace(.5, 1., 5):
+            x = .5 + fraction*(lane_x-.5)
+            y = (1-fraction)*(roof-.025) + fraction*np.clip(scene.lane.center[1]/h, roof-.08, roof-.04)
+            strip = road[int((y-.005)*h):int((y+.005)*h), int((x-.04)*w):int((x+.04)*w)]
+            if not strip.size or np.any(strip.mean(axis=1) < .6):
+                break
+        else:
+            return Candidate(0, Corridor.CONFIRMED, "centered_lane_asphalt")
     if direction and scene.lane and direction*scene.lane.lane_offset > 0:
         edge = scene.ego_mask[0 if direction < 0 else 2]
         lo, hi = sorted((edge, edge + direction*.08))
@@ -242,3 +254,16 @@ def forward_candidate(scene, direction):
         if shoulder.size and (shoulder.mean(axis=1) >= .5).mean() >= .45:
             return Candidate(direction, Corridor.CONFIRMED, "lane_side_asphalt")
     return Candidate(direction, Corridor.UNKNOWN, "pavement_unseen")
+
+def wide_turn_surface(scene, direction):
+    """Require a paved sweep from the car into the side of the junction."""
+    road = scene.drivable_area
+    h, w = road.shape
+    roof = scene.ego_mask[1]
+    for i in range(6):
+        x = .5 + direction*(.03+.067*i)
+        y = roof-.02-.012*i
+        patch = road[int((y-.02)*h):int((y+.02)*h), int((x-.065)*w):int((x+.065)*w)]
+        if not patch.size or np.any(patch.mean(axis=1) < .85):
+            return False
+    return True

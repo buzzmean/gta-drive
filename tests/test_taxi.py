@@ -474,8 +474,8 @@ def test_detected_and_invisible_obstructions(config, mode):
     scene.visual_motion = 0.
     for i in range(25):
         m = p.decide(scene, ROAD, Intent(mode), 2, 2+i/10, throttle_applied=True)
-        assert m.reverse_until == 0 and m.action is None
-    assert 0 in p.failed
+        assert m.action is None
+    assert p.reverse_attempts == 1
 
 
 @pytest.mark.parametrize("estimated,limit", [(False, 16), (True, 14)])
@@ -499,13 +499,11 @@ def test_failed_exit_stays_excluded_and_retry_is_bounded(config):
     road = np.zeros((100, 200), np.uint8)
     road[:, 10:190] = 1
     scene = Scene(road, road*0, None, [], "CPU", 0, visual_motion=0.)
-    directions = []
-    for i in range(100):
+    for i in range(150):
         m = p.decide(scene, ROAD, Intent("join_road"), 1, i/10, throttle_applied=True)
-        if m.target:
-            directions.append(m.steer)
-        assert m.reverse_until == 0
-    assert len(set(directions)) == 2 and len(p.failed) == 2
+        if m.reverse_until:
+            assert m.reason == "stuck_reverse"
+    assert p.reverse_attempts == config["driving"]["max_reverse_attempts"]
     assert m.target == 0 and m.reason == "stuck_unrecoverable"
 
 
@@ -543,12 +541,12 @@ def test_straight_cruise_with_target_behind(config):
     drive(scene, 1)
     drive(scene, 1)
     motion = drive(scene, 1)
-    assert 45 <= motion.target <= 60
+    assert 16 <= motion.target <= 22
     assert motion.steer == drive(scene, 0).steer
     assert abs(motion.steer) < .08
     assert drive(replace(scene, lane=Lane((160,60), .6, 0)), 1).target < motion.target
     p.d["max_speed"] = 35
-    assert drive(scene, 1).target == 35
+    assert drive(scene, 1).target == 20
 
 
 @pytest.mark.parametrize("leg,sign", [(State.DRIVE_TO_PICKUP, 1), (State.DRIVE_TO_DROPOFF, -1)])
@@ -964,3 +962,53 @@ def test_recovery_holds_through_forward_mask_loss_and_limits_attempts(config):
         assert tick(start+1.1).reason == "stuck_reverse"
         assert tick(start+1.3).reason == "recovery_stop"
     assert tick(10.7).reason == "stuck_unrecoverable"
+
+
+def test_clean_straight_with_distant_car_and_alternating_route(config):
+    from src.hud_perception import MinimapNavigator
+    planner, radar = TaxiPlanner(config), MinimapNavigator(config["hud"])
+    road = np.zeros((100, 200), np.uint8)
+    road[:, 73:128] = 1
+    car = Detection("car", .9, (87, 30, 5, 4), 78)
+    scene = Scene(road, road*0, Lane((97, 40), -.03, .4), [car], "CPU", 1)
+    for i, raw in enumerate([-.19, 1., -.19, -1., -.19, 1.]):
+        angle = radar.route_bearing(raw, True)
+        if i:
+            assert angle == 1.
+        hud = replace(ROAD, nav=Navigation(angle, has_route_line=True))
+        intent = Intent("uturn", turn_direction=1) if i >= 3 else Intent("drive")
+        m = planner.decide(scene, hud, intent, 12, i*.1)
+        assert m.target > 0 and abs(m.steer) < .08
+        if i:
+            assert m.target <= 20
+    for _ in range(3):
+        angle = radar.route_bearing(-.19, True)
+    assert angle == -.19
+
+
+def test_constant_speed_demand_triggers_reverse_without_pwm_feedback(config):
+    mask = np.ones((100, 200), np.uint8)
+    scene = Scene(mask, mask*0, Lane((100, 45), 0, 0), [], "CPU", 1)
+    planner = TaxiPlanner(config)
+    for i in range(19):
+        motion = planner.decide(scene, ROAD, Intent("drive"), 0, i/10,
+                                throttle_applied=i % 2 == 0)
+        if i < 16:
+            assert motion.target == 60
+        else:
+            assert motion.reason == "stuck_reverse" and motion.reverse_until == pytest.approx(2.8)
+            assert motion.steer != 0
+
+
+def test_post_calibration_single_low_health_cannot_request_repair(config):
+    mission = calibrated(config)
+    for i, hp in enumerate([.07, .89, .89, .89, .89]):
+        intent = mission.update(replace(IDLE, health=hp), 0, (i+1)*.1)
+        assert intent.action != "/repaircar" and mission.state != State.REPAIR
+
+    # A configured non-critical service threshold still authorizes a real repair.
+    config["driving"]["repair_threshold"] = .50
+    mission = calibrated(config)
+    for i in range(5):
+        intent = mission.update(replace(IDLE, health=.45), 0, (i+1)*.1)
+        assert (intent.action == "/repaircar") == (i == 4)

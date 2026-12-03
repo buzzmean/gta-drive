@@ -98,6 +98,8 @@ class TaxiFSM:
             self.damage_baseline = None
         self.vital_stamp = now
         hp = hud.health
+        needs_repair = self.control_ready and self.state != State.CALIBRATE and hp is not None and hp < self.d["repair_threshold"]
+        self.vital_counts["repair"] = self.vital_counts.get("repair", 0)+1 if needs_repair else 0
         moving = speed is not None and speed > 0 and self.state != State.CALIBRATE
         if moving and hp is not None:
             while self.hp_samples and now-self.hp_samples[0][0] > self.safety["damage_window_s"]:
@@ -169,8 +171,7 @@ class TaxiFSM:
             if state in (State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF) and phase == "open":
                 phase = "JOIN_ROAD"
             self.enter(state, now, phase)
-            if state == State.TAKE_ORDER and phase == "open" and not self.fuel_due and not (
-                    hud.health is not None and hud.health < self.d["repair_threshold"]):
+            if state == State.TAKE_ORDER and phase == "open" and not self.fuel_due:
                 self.order_line_seen = hud.nav.has_route_line
                 return self.phase_to("select_delivery", now, "/cmenu")
         return Intent("calibrate")
@@ -348,7 +349,7 @@ class TaxiFSM:
                      and self.since <= event.observed <= now and now-event.observed <= 1.)
         stopped = speed is not None and speed <= 1
         if (self.state != State.REPAIR and hud.health is not None
-                and hud.health < self.d["repair_threshold"] and now >= self.repair_after):
+                and self.vital_counts.get("repair", 0) >= self.safety["vital_frames"] and now >= self.repair_after):
             self.saved = self.state, "open" if self.phase == "UTURN" else self.phase, now-self.since
             self.enter(State.REPAIR, now)
         if self.state == State.REPAIR:

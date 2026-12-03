@@ -48,6 +48,23 @@ class MinimapNavigator:
     def __init__(self, config):
         self.c = config
         self.arrival_frames = 0
+        self.behind_angle = None
+        self.forward_frames = 0
+
+    def route_bearing(self, angle, has_line):
+        if not has_line:
+            self.behind_angle = None
+            self.forward_frames = 0
+            return angle
+        if angle is not None and abs(angle) >= .85:
+            if self.behind_angle is None:
+                self.behind_angle = angle
+            self.forward_frames = 0
+        elif self.behind_angle is not None:
+            self.forward_frames += 1
+            if self.forward_frames >= 3:
+                self.behind_angle = None
+        return self.behind_angle if self.behind_angle is not None else angle
 
     def analyze(self, minimap):
         c = self.c
@@ -156,7 +173,7 @@ class MinimapNavigator:
         tiles = cv2.resize(route | marker_mask, (16,16), interpolation=cv2.INTER_AREA)
         bits = int.from_bytes(np.packbits(tiles >= c["route_tile_intensity"]).tobytes(), "big")
         steering = None if angle is None else float(np.clip(angle/(pi/2), -1, 1))
-        return Navigation(steering, min(1., curve), distance <= c["near_radius"], arrived, bits, has_line, quality)
+        return Navigation(self.route_bearing(steering, has_line), min(1., curve), distance <= c["near_radius"], arrived, bits, has_line, quality)
 
 
 @dataclass(frozen=True)

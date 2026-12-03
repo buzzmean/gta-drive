@@ -86,6 +86,7 @@ def main(argv=None):
         ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
         taxi_hud = HUDPerception(cfg)
         vitals = VitalFilter()
+        vitals_epoch = None
         mission = TaxiFSM(cfg)
         receipts = ScreenReceipts(cfg["order_receipts"], hud.ocr) if cfg.get("order_receipts") else None
         planner = TaxiPlanner(cfg)
@@ -150,6 +151,9 @@ def main(argv=None):
                                             find_pumps=mission.state == State.REFUEL or preview,
                                             find_dialog=mission.state == State.TAKE_ORDER)
                 hud_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
+                if control is not None and control.active and control.epoch != vitals_epoch:
+                    vitals = VitalFilter()
+                    vitals_epoch = control.epoch
                 instruments = vitals.update(raw_hud, hud_time, service=mission.vital_service)
             track_route = route is not None and (preview or control.active)
             match = route.update(crop(frame, roi), reading) if track_route else None
@@ -278,7 +282,7 @@ def main(argv=None):
                 red = any(obj.name == "traffic light" and obj.distance <= cfg["driving"]["lookahead_m"]
                           and red_signal(frame, obj.box) for obj in scene.objects)
                 motion = planner.decide(scene, instruments, intent, speed, captured, red,
-                                        recovery_enabled=mission.on_delivery_leg, speed_estimated=reading is None,
+                                        recovery_enabled=mission.on_delivery_leg or mission.phase == "UTURN", speed_estimated=reading is None,
                                         throttle_applied=control.consume_throttle())
                 if motion.reason == "stuck_unrecoverable" or mission.state == State.PAUSED:
                     worker.cancelled.set()
@@ -303,7 +307,7 @@ def main(argv=None):
                                       health=instruments.health, fuel=instruments.fuel,
                                       gps_angle=instruments.nav.gps_angle,
                                       backend="vgamepad" if control.gamepad else "SendInput",
-                                      rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until, reverse_limit=cfg["driving"]["reverse_limit"],
+                                      stall_recovery=motion.stall_recovery, rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until, reverse_limit=cfg["driving"]["reverse_limit"],
                                       frame_id=frame_id, model_time=model_time)
                 trace.emit(sample, "desired", speed=speed, speed_source="rapidocr" if reading is not None else
                            ("held" if speed is not None else "unknown"), estimated=reading is None,

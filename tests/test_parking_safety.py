@@ -536,3 +536,26 @@ def test_0408_curve_returns_left_before_loss_of_pavement():
                 assert m.target == 0
     finally:
         capture.release()
+
+
+def test_0429_straight_dvr_distant_car_does_not_block_forward_path():
+    import cv2
+    from src.ai_perception import Perception
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 04.29.11.31.DVR.mp4"
+    if not path.is_file():
+        pytest.skip("Optional 04:29 pole DVR unavailable")
+    capture = cv2.VideoCapture(str(path))
+    cfg = load_config()
+    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    planner = TaxiPlanner(cfg)
+    try:
+        for t in (6, 8, 10, 14):
+            capture.set(cv2.CAP_PROP_POS_MSEC, 1000*t)
+            ok, frame = capture.read()
+            assert ok
+            scene = ai.analyze(frame)
+            hud = replace(HUD_ROUTE, nav=Navigation(1., has_route_line=True))
+            motion = planner.decide(scene, hud, Intent("uturn", turn_direction=1), 0, t)
+            assert motion.reason == "navigate" and 0 < motion.target <= 20
+    finally:
+        capture.release()

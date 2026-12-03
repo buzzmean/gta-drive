@@ -262,6 +262,7 @@ class Scene:
     rear_tracking_inliers: int = 0
     camera_axis_error: float | None = None
     refined_road_ratio: float = 0.
+    rear_lamps_confirmed: bool = False
 
     @property
     def camera_misaligned(self):
@@ -351,6 +352,7 @@ class Perception:
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
                                    self.require_taillights, warm=self.allow_rear_tracking) if self.auto_align else None
+        rear_confirmed = bool(self.auto_align and self.require_taillights and issue is None)
         axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
         if issue is None and self.axial_profile == "dark_body":
             if axis is None:
@@ -359,12 +361,13 @@ class Perception:
                 issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
         raw_issue = issue
         if self.auto_align and self.require_taillights:
-            issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking)
+            issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking,
+                                          rear_confirmed=rear_confirmed)
         if issue is None and self.axial_profile == "dark_body":
             # Tracking smoke over the lamps cannot waive the axial check.
-            if axis is None:
+            if axis is None and not self.rear_view.tracked:
                 issue = "rear_axis_unconfirmed"
-            elif abs(axis) > self.axial_tolerance:
+            elif axis is not None and abs(axis) > self.axial_tolerance:
                 issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
             if issue is None:
                 objects = exclude_observed_body(objects, observed_body)
@@ -381,6 +384,7 @@ class Perception:
         scene.camera_raw_issue = raw_issue
         scene.camera_axis_error = axis
         scene.refined_road_ratio = refined_ratio
+        scene.rear_lamps_confirmed = rear_confirmed
         if self.auto_align and self.require_taillights:
             scene.rear_view_tracked = self.rear_view.tracked
             scene.rear_tracking_inliers = self.rear_view.inliers

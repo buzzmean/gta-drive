@@ -67,7 +67,9 @@ def paired_tail_lights(frame, box, *, warm=False):
 class RearViewContinuity:
     """Briefly bridge smoke over red lenses using an already verified rear body.
 
-    Never establishes calibration and never refreshes its lease from tracking.
+    Never establishes calibration or refreshes its lease from tracking alone.
+    Direct rear-lamp evidence may renew the lease after geometry is verified;
+    the reference itself stays fixed until a fully confirmed pose returns.
     Raw oblique evidence invalidates the reference immediately.
     """
     def __init__(self):
@@ -79,10 +81,10 @@ class RearViewContinuity:
         self.inliers = 0
         self.orb = cv2.ORB_create(nfeatures=1200, edgeThreshold=8, fastThreshold=8)
 
-    def update(self, frame, issue, mask, enabled=False):
+    def update(self, frame, issue, mask, enabled=False, *, rear_confirmed=False):
         now = self.clock()
         self.tracked, self.inliers = False, 0
-        if issue not in (None, "rear_lights_unconfirmed"):
+        if issue not in (None, "rear_lights_unconfirmed", "rear_axis_unconfirmed"):
             self.reference = None
             return issue
         if issue and (not enabled or self.reference is None or not 0 <= now-self.stamp <= 2.):
@@ -120,6 +122,8 @@ class RearViewContinuity:
                 or angle > 3 or np.max(np.abs(transform[:, 2])) > 15):
             return issue
         self.tracked = True
+        if issue == "rear_axis_unconfirmed" and rear_confirmed:
+            self.stamp = now
         return None
 
 

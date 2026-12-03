@@ -12,6 +12,7 @@ if __name__ == "__main__":
 import argparse
 from contextlib import ExitStack
 from copy import copy
+from collections import deque
 from pathlib import Path
 from time import monotonic
 
@@ -21,7 +22,7 @@ from .ai_perception import Perception, create_preview_window, overlay
 from .capture import LiveScreenCapture, VideoFileCapture, crop, rectangle
 from .control import Control, Sample
 from .watchdog import GameWindow, ProgressWatchdog
-from .telemetry import TickLog
+from .telemetry import TickLog, save_camera_context
 from .route_follower import RouteFollower
 from .speedometer import SpeedHistory, Speedometer
 from .config import DEFAULT_CONFIG, load_config, pixels
@@ -124,6 +125,7 @@ def main(argv=None):
         manual = None
         previous_view = None
         scene_capture_time = None
+        camera_history = deque(maxlen=32)
         if preview:
             control = None
             if taxi:
@@ -189,6 +191,14 @@ def main(argv=None):
             ai.allow_rear_tracking = bool(taxi and control is not None and control.active
                                           and control.epoch == previous_epoch and mission.control_ready)
             scene = ai.analyze(frame)
+            if taxi and control is not None and control.active:
+                camera_history.append((frame.copy(),dict(frame_id=frame_id,captured_s=captured,
+                    camera_issue=scene.camera_issue,camera_raw_issue=scene.camera_raw_issue,
+                    camera_axis_error=scene.camera_axis_error,rear_lamps_confirmed=scene.rear_lamps_confirmed,
+                    rear_view_tracked=scene.rear_view_tracked,rear_tracking_inliers=scene.rear_tracking_inliers,
+                    tracking_enabled=ai.allow_rear_tracking,speed=reading)))
+            else:
+                camera_history.clear()
             flow_dt = captured-scene_capture_time if scene_capture_time is not None else 0.
             flow_per_s = (scene.visual_motion/flow_dt if scene.visual_motion is not None and 0 < flow_dt <= .6 else None)
             scene_capture_time = captured
@@ -366,6 +376,10 @@ def main(argv=None):
                 if motion.reason == "stuck_unrecoverable" or mission.state == State.PAUSED:
                     worker.cancelled.set()
                     mission.pause(motion.reason)
+                    control.pause(mission.pause_reason, previous_epoch)
+                    camera_context = None
+                    if mission.pause_reason in ("camera_misaligned","camera_axis_unconfirmed"):
+                        camera_context = save_camera_context(args.tick_log.parent/"last-camera-pause",camera_history,mission.pause_reason)
                     diagnostic = args.tick_log.parent / f"pause-{int(captured*1000)}-{frame_id}.jpg"
                     saved = cv2.imwrite(str(diagnostic), frame)
                     trace.emit(Sample(captured, speed, speeds.last_valid, 0, 0, None, mission.pause_reason,
@@ -373,8 +387,8 @@ def main(argv=None):
                                reason=mission.pause_reason, order_id=mission.order_id,
                                previous_state=before.state.value, previous_phase=before.phase, paid_orders=mission.paid_orders,
                                receipt=vars(event) if event else None, diagnostic_frame=str(diagnostic) if saved else None,
+                               camera_context=camera_context,
                                destination=vars(instruments.destination) if instruments.destination else None)
-                    control.pause(mission.pause_reason, previous_epoch)
                     continue
                 if motion.reason != "no_confirmed_exit" or before.order_id != mission.order_id:
                     unknown_since, saved_unknown = None, False
@@ -431,6 +445,7 @@ def main(argv=None):
                            route_path=instruments.nav.route_path[::max(1,len(instruments.nav.route_path)//16)],
                            visual_motion_per_s=flow_per_s, route_only=mission.route_only,
                            refined_road_ratio=scene.refined_road_ratio,
+                           rear_lamps_confirmed=scene.rear_lamps_confirmed,
                            camera_loss_frames=mission.camera_loss_frames,
                            rear_lights_missing_s=(None if mission.rear_lights_missing_since is None else
                                                   max(0., mission_time-mission.rear_lights_missing_since)),

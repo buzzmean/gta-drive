@@ -25,6 +25,30 @@ def json_value(value):
     return f"<unsupported: {type(value).__name__}>"
 
 
+def save_camera_context(directory, frames, reason):
+    """Bounded replay evidence, written only after input has been paused."""
+    import cv2
+    directory = Path(directory)
+    try:
+        directory.mkdir(parents=True,exist_ok=True)
+        manifest = directory/"index.json"
+        manifest.unlink(missing_ok=True)
+        rows = []
+        for i,(frame,observations) in enumerate(list(frames)[-32:]):
+            name = f"{i:02d}.jpg"
+            if not cv2.imwrite(str(directory/name),frame,[cv2.IMWRITE_JPEG_QUALITY,95]):
+                raise OSError("Could not save camera replay frame")
+            rows.append(dict(observations,file=name))
+        data = dict(reason=reason,frames=rows)
+        temporary = directory/"index.json.tmp"
+        temporary.write_text(json.dumps(json_value(data),ensure_ascii=False,allow_nan=False),encoding="utf-8")
+        temporary.replace(manifest)
+        return str(manifest)
+    except (OSError,cv2.error,ValueError) as exc:
+        print(f"Camera diagnostic context failed: {exc}",flush=True)
+        return None
+
+
 class TickLog:
     """One writer; filesystem latency does not block the input watchdog."""
     def __init__(self, path, max_bytes=30*1024*1024, backups=4):

@@ -125,6 +125,45 @@ class Navigation:
     route_bits: int = 0
     has_route_line: bool = False
     line_quality: str = "absent"
+    route_path: tuple = ()  # ordered image coordinates, starting near the player
+
+
+def trace_route(component, center, far_radius):
+    """Follow white connectivity from the player, not every ring intersection.
+
+    Radial averaging mixes the outbound line with a later parallel/returning
+    part of the same route. A shortest-path tree preserves their ordering.
+    Work only inside the local radar neighbourhood; icons remain excluded by
+    component selection in MinimapNavigator.
+    """
+    h, w = component.shape
+    y, x = np.nonzero(component)
+    if not len(x):
+        return ()
+    radius = np.hypot((x/w-center[0])*2, (y/h-center[1])*2)
+    seed = int(np.argmin(radius))
+    start = int(y[seed]), int(x[seed])
+    yy, xx = np.indices(component.shape)
+    domain = ((component > 0) & (np.hypot((xx/w-center[0])*2,
+                                         (yy/h-center[1])*2) <= far_radius+.08))
+    if not domain[start]:
+        return ()
+    previous = {start: None}
+    queue = deque([start])
+    last = start
+    while queue:
+        last = row, col = queue.popleft()
+        for dy, dx in ((-1,0),(0,-1),(0,1),(1,0),(-1,-1),(-1,1),(1,-1),(1,1)):
+            node = row+dy, col+dx
+            if (0 <= node[0] < h and 0 <= node[1] < w
+                    and domain[node] and node not in previous):
+                previous[node] = last
+                queue.append(node)
+    path = []
+    while last is not None:
+        path.append((last[1], last[0]))
+        last = previous[last]
+    return tuple(reversed(path))
 
 
 class MinimapNavigator:
@@ -221,6 +260,7 @@ class MinimapNavigator:
         angle, curve = marker_angle, 0.
         has_line = False
         quality = "absent"
+        path = ()
         if x.size:
             radii, angles = polar(x, y)
             ids = labels[y, x]
@@ -244,9 +284,20 @@ class MinimapNavigator:
                 chosen = ids[seeds[np.argmin(radii[seeds])]]
                 keep = ids == chosen
                 route[y[keep], x[keep]] = 255
+                path = trace_route(route, c["map_center"], c["far_lookahead"])
                 in_ring = keep & ring
                 radii, angles = radii[in_ring], angles[in_ring]
                 def bearing(radius):
+                    # The first encounter along the route is the next turn;
+                    # another stroke crossing this ring may be a block away.
+                    if path:
+                        px, py = np.asarray(path).T
+                        pr, pa = polar(px, py)
+                        hits = np.flatnonzero(pr >= radius)
+                        if hits.size:
+                            k = int(hits[0])
+                            band = pa[max(0,k-2):k+3]
+                            return atan2(float(np.sin(band).mean()), float(np.cos(band).mean()))
                     delta = np.abs(radii-radius)
                     band = angles[delta <= delta.min()+.04]
                     return atan2(float(np.sin(band).mean()), float(np.cos(band).mean()))
@@ -256,7 +307,7 @@ class MinimapNavigator:
         tiles = cv2.resize(route | marker_mask, (16,16), interpolation=cv2.INTER_AREA)
         bits = int.from_bytes(np.packbits(tiles >= c["route_tile_intensity"]).tobytes(), "big")
         steering = None if angle is None else float(np.clip(angle/(pi/2), -1, 1))
-        return Navigation(self.route_bearing(steering, has_line), min(1., curve), distance <= c["near_radius"], arrived, bits, has_line, quality)
+        return Navigation(self.route_bearing(steering, has_line), min(1., curve), distance <= c["near_radius"], arrived, bits, has_line, quality, path)
 
 
 @dataclass(frozen=True)

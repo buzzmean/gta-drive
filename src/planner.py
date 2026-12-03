@@ -315,7 +315,10 @@ class TaxiPlanner:
         # A courtyard lane offset points toward a visible patch; it is not
         # evidence that a moving car has overshot the edge of a road.
         edge = following and not parking_access and not appearance_access and lane is not None and abs(offset) > self.d["edge_return_offset"]
-        return_side = -int(np.sign(offset)) if edge else 0
+        # Lane.offset is the direction TO the target asphalt, not vehicle
+        # displacement FROM a lane. Never reverse its sign at an arbitrary
+        # magnitude: that used to steer away from the same road on a curve.
+        return_side = int(np.sign(offset)) if edge else 0
         if following and lane and abs(offset) > .08 and available:
             self.road_side = return_side or int(np.sign(offset))
         recovering_leg = recovery_enabled and (following or mode == "uturn")
@@ -396,6 +399,12 @@ class TaxiPlanner:
 
         short_return = False
         if edge:
+            if mode == "join_road":
+                # Far asphalt above the roof cannot bridge a newly missing
+                # near-ground cross-section beside the body.
+                near_access = parking_side_candidate(scene, return_side)
+                if near_access.state != Corridor.CONFIRMED:
+                    return stop("no_confirmed_exit", near_access.state)
             available.intersection_update({0, return_side})
             available.discard(return_side)
             if candidates[1 if return_side < 0 else 2].state != Corridor.BLOCKED:
@@ -498,7 +507,7 @@ class TaxiPlanner:
         if edge:
             limit = .18 if short_return else .55
             blend = min(1., (abs(offset)-self.d["edge_return_offset"])/.10)
-            steer = float(np.clip(-offset*self.d["offset_weight"]*blend, -limit, limit)) if return_side in available else 0.
+            steer = float(np.clip(offset*self.d["offset_weight"]*blend, -limit, limit)) if return_side in available else 0.
             target = min(target, 10 if short_return else self.d["yard_speed"])
         elif following and not parking_access and abs(steer) > .15 and not curved_pavement(scene, int(np.sign(steer))):
             # A centered clear strip permits going straight, not turning through an edge.
@@ -506,9 +515,8 @@ class TaxiPlanner:
                 return stop("no_confirmed_exit")
             steer = 0.
             target = min(target, self.d["yard_speed"])
-        if following and lane and not edge and not parking_access and offset*steer > 0:
-            # Taper outward input to zero before entering the edge-return band.
-            steer *= min(1., (self.d["edge_return_offset"]-abs(offset))/.05)
+        # A larger target offset must not erase the correction just before
+        # the edge band. Feasibility above constrains the actual asphalt path.
         if parking_access:
             if any(c.direction == direction and c.reason == "appearance_supported_side_tube" for c in access):
                 target = min(target, 8.)
@@ -533,6 +541,8 @@ class TaxiPlanner:
             reason = "appearance_supported_access"
         if scene.rear_view_tracked:
             target = min(target, 10.)
+        if scene.refined_road_ratio > 0:
+            target = min(target, 16.)
         if (following and lane and abs(lane.lane_offset) < STEER_DEAD_ZONE
                 and abs(lane.lane_heading) > .6):
             # A centered offset plus a very oblique heading is weak geometry,

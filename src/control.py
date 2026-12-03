@@ -310,10 +310,10 @@ class Control(AbstractContextManager):
             if self.active and self.epoch == epoch and not self.emergency:
                 self._pause(reason, monotonic())
 
-    def observe_progress(self, epoch, now, order, stage, moving, bits):
+    def observe_progress(self, epoch, now, order, stage, moving, bits, metres=None):
         with self.lock:
             if self.active and self.epoch == epoch and self.progress:
-                self.progress.observe(now, order, stage, moving, bits)
+                self.progress.observe(now, order, stage, moving, bits, metres)
 
     def press(self, key):
         if key in (self.keyboard.Key.f9, self.keyboard.Key.f10):

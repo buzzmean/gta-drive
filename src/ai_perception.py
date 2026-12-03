@@ -11,9 +11,10 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from .corridor import (hood_view_issue, third_person_issue, appearance_supported_pavement,
+from .corridor import (hood_view_issue, third_person_issue, rear_body_profile, appearance_supported_pavement,
                       observed_access_body, parking_side_candidate, Corridor, RearViewContinuity)
 from .config import DEFAULT_EGO_MASK
+from .road_surface import surface_tensor, surface_mask, refine_road
 
 
 CLASSES = {0: ("person", 1.7), 2: ("car", 1.5), 3: ("motorcycle", 1.2),
@@ -67,7 +68,7 @@ def mask(scores, size, *, road=False):
 @dataclass(frozen=True)
 class Lane:
     center: tuple
-    lane_offset: float
+    lane_offset: float  # target point relative to image centre; right is positive
     lane_heading: float  # radians, right is positive
 
 
@@ -134,6 +135,27 @@ def is_ego_vehicle(name, x1, y1, x2, y2, w, h):
     overlap_w = max(0, min(x2, right) - max(x1, left))
     overlap_h = max(0, min(y2, bottom) - max(y1, top))
     return overlap_w * overlap_h >= .50 * (right - left) * (bottom - top)
+
+
+def exclude_observed_body(objects, body):
+    """Handle speed-dependent camera zoom without enlarging the fixed ego ROI.
+
+    Call only after independent rear/axis confirmation. A smaller distant car
+    above the measured body, pedestrians and traffic signals remain hazards.
+    """
+    if body is None:
+        return objects
+    left,top,right,bottom = body
+    width,height = right-left,bottom-top
+    def own(obj):
+        if obj.name in ("person","traffic light"):
+            return False
+        x,y,w,h = obj.box
+        overlap = max(0,min(x+w,right)-max(x,left))*max(0,min(y+h,bottom)-max(y,top))
+        return (overlap >= .80*w*h and w*h >= .35*width*height
+                and abs(x+w/2-(left+right)/2) <= .15*width
+                and abs(y+h-bottom) <= .15*height)
+    return [obj for obj in objects if not own(obj)]
 
 
 def _decode_objects(raw, transform, size, fov, exclude_ego=True, ego_mask=None):
@@ -238,6 +260,8 @@ class Scene:
     camera_raw_issue: str | None = None
     rear_view_tracked: bool = False
     rear_tracking_inliers: int = 0
+    camera_axis_error: float | None = None
+    refined_road_ratio: float = 0.
 
     @property
     def camera_misaligned(self):
@@ -246,6 +270,8 @@ class Scene:
     @property
     def camera_near_axis(self):
         """Only a cue to slow the search; never evidence that driving is safe."""
+        if self.camera_axis_error is not None:
+            return abs(self.camera_axis_error) <= .06
         if self.ego_box is None:
             return False
         x1, y1, x2, y2 = self.ego_box
@@ -255,18 +281,32 @@ class Scene:
 
 
 class Perception:
+    surface = None
+    axial_profile = None
+    axial_tolerance = .025
     allow_rear_tracking = False
     auto_align = False
     require_taillights = False
     camera_mode = "third_person"
     ego_mask = DEFAULT_EGO_MASK
 
-    def __init__(self, directory, cpu=False, fov=75):
+    def __init__(self, directory, cpu=False, fov=75, surface=False, warmup=False):
         self.segment = Model(Path(directory) / "twinlitenet.onnx", cpu)
         self.detect = Model(Path(directory) / "yolov8n.onnx", cpu)
+        self.surface = Model(Path(directory) / "segformer_b0_cityscapes.onnx", cpu) if surface else None
+        if warmup:
+            self.warm_up()
         self.previous_view = None
         self.rear_view = RearViewContinuity()
         self.fov = fov
+
+    def warm_up(self):
+        # DirectML compiles kernels lazily. Do this before creating Control /
+        # announcing Pause, never on the first ACTIVE frame's input lease.
+        self.segment.run(np.zeros((1,3,360,640),np.float32),["da","ll"])
+        self.detect.run(np.zeros((1,3,640,640),np.float32))
+        if self.surface is not None:
+            self.surface.run(np.zeros((1,3,288,512),np.float32))
 
     def analyze(self, frame):
         size = frame.shape[1::-1]
@@ -311,12 +351,36 @@ class Perception:
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
                                    self.require_taillights, warm=self.allow_rear_tracking) if self.auto_align else None
+        axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
+        if issue is None and self.axial_profile == "dark_body":
+            if axis is None:
+                issue = "rear_axis_unconfirmed"
+            elif abs(axis) > self.axial_tolerance:
+                issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
         raw_issue = issue
         if self.auto_align and self.require_taillights:
             issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking)
+        if issue is None and self.axial_profile == "dark_body":
+            # Tracking smoke over the lamps cannot waive the axial check.
+            if axis is None:
+                issue = "rear_axis_unconfirmed"
+            elif abs(axis) > self.axial_tolerance:
+                issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
+            if issue is None:
+                objects = exclude_observed_body(objects, observed_body)
+        refined_ratio = 0.
+        if self.surface is not None and issue is None:
+            front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
+            if front.size and front.mean() < .30:
+                semantic, = self.surface.run(surface_tensor(frame))
+                road, refined_ratio = refine_road(frame, road, surface_mask(semantic), self.ego_mask, lines)
+                provider = "/".join(dict.fromkeys((self.segment.provider,self.detect.provider,self.surface.provider)))
+                ms = 1000*(perf_counter()-start)
         scene = Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
                       motion, issue, ego_box, ego_mask=self.ego_mask, rear_grass=tuple(ground))
         scene.camera_raw_issue = raw_issue
+        scene.camera_axis_error = axis
+        scene.refined_road_ratio = refined_ratio
         if self.auto_align and self.require_taillights:
             scene.rear_view_tracked = self.rear_view.tracked
             scene.rear_tracking_inliers = self.rear_view.inliers

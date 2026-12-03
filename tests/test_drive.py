@@ -253,7 +253,7 @@ def test_video_preview_has_no_keyboard(tmp_path, monkeypatch):
     masks = frame[:, :, 0]
     fake = Mock()
     fake.analyze.return_value = Scene(masks, masks, None, [], "CPU", 1.)
-    monkeypatch.setattr(drive, "Perception", lambda *args: fake)
+    monkeypatch.setattr(drive, "Perception", lambda *args, **kwargs: fake)
     monkeypatch.setattr(drive, "Control", lambda: pytest.fail("keyboard in preview"))
     for name in ("namedWindow", "resizeWindow", "setWindowProperty", "imshow", "destroyAllWindows"):
         monkeypatch.setattr(cv2, name, Mock())

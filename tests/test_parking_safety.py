@@ -485,20 +485,21 @@ def test_configured_mask_preserves_adjacent_obstacle():
     assert evaluate(scene, 0).state == Corridor.UNKNOWN
 
 
-def test_latest_rear_view_passes_preflight_and_has_parking_exit():
+def test_old_oblique_rear_dvr_no_longer_passes_axial_preflight():
     from src.replay_parking import replay
     path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 02.30.02.23.DVR.mp4"
     if not path.exists():
         pytest.skip("Optional December 3 parking recording unavailable")
     rows = list(replay(path, [8.8+i*.1 for i in range(12)]))
-    assert not any(row["camera_misaligned"] for row in rows)
-    assert [r["control_ready"] for r in rows[:3]] == [False, False, True]
-    assert rows[2]["state"] == "TAKE_ORDER" and rows[2]["action"] == "/cmenu"
+    # Red lenses are visible, but so is a substantial flank. This was an
+    # unsafe positive fixture before checking the camera/vehicle axes.
+    assert all(row["camera_misaligned"] for row in rows)
+    assert not any(row["control_ready"] for row in rows)
     assert all(r["applied"] == [] for r in rows)
-    assert 0 < rows[-1]["eligible_join_target"] <= 16
+    assert rows[-1]["eligible_join_target"] == 0
     # This segment contains a rear camera view, not the order-taking menus.
     # A recorded GPS line cannot stand in for the missing Start interaction.
-    assert rows[-1]["state"] == "TAKE_ORDER"
+    assert rows[-1]["state"] == "CALIBRATE"
     assert not any(r["action"] in ("select_delivery", "menu_enter") for r in rows)
 
 
@@ -528,15 +529,15 @@ def test_failed_preflight_requires_new_consecutive_samples(failure):
     assert mission.state == State.CALIBRATE and not mission.control_ready
 
 
-def test_recorded_centered_lane_calibrates_in_three_good_frames():
+def test_centered_lane_alone_does_not_confirm_camera_axis():
     from src.replay_parking import replay
     path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 01.55.17.20.DVR.mp4"
     if not path.exists():
         pytest.skip("Optional rear-view DVR unavailable")
     rows = list(replay(path, [14.80, 14.85, 14.90]))
     assert all(-.08 <= r["lane"] <= -.02 for r in rows)
-    assert [r["ready_frames"] for r in rows] == [1, 2, 3]
-    assert rows[-1]["state"] == "TAKE_ORDER"
+    assert [r["ready_frames"] for r in rows] == [0, 0, 0]
+    assert rows[-1]["state"] == "CALIBRATE"
 
 
 def test_latest_recording_small_lane_with_visible_flank():
@@ -649,13 +650,15 @@ def test_0351_wall_approach_steers_back_to_asphalt():
         capture.release()
 
 
-def test_0408_curve_returns_left_before_loss_of_pavement():
+def test_0408_curve_with_unconfirmed_camera_does_not_authorize_steering():
     import cv2
     from src.ai_perception import Perception
     path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 04.08.27.30.DVR.mp4"
     if not path.is_file():
         pytest.skip("Optional 04:08 junction DVR unavailable")
     ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    ai.auto_align = ai.require_taillights = True
+    ai.axial_profile = "dark_body"
     capture = cv2.VideoCapture(str(path))
     planner = TaxiPlanner(load_config())
     try:
@@ -668,9 +671,8 @@ def test_0408_curve_returns_left_before_loss_of_pavement():
             hud = replace(HUD_ROUTE, nav=Navigation(.6, has_route_line=True))
             m = planner.decide(scene, hud, Intent("drive"), 14, t)
             if t == 20:
-                assert m.steer < 0 and 0 < m.target <= 16
-            else:
-                assert m.target == 0
+                assert scene.camera_misaligned
+            assert m.target == 0 and m.steer == 0
     finally:
         capture.release()
 

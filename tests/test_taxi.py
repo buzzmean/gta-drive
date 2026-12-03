@@ -432,7 +432,8 @@ def test_asphalt_priority_and_directional_fork(config, sign):
         return p.decide(s, gps, Intent("drive"), 30, 0).steer
     steer(scene)
     steer(scene)
-    assert steer(scene)*sign < 0
+    # Offset is direction TO the target, not displacement of the vehicle.
+    assert steer(scene)*sign > 0
     straight = replace(scene, lane=Lane((100,60), 0, 0))
     assert abs(steer(straight)) <= .20
     opposite_side = slice(140, 200) if sign > 0 else slice(0, 60)
@@ -692,7 +693,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     model.analyze.side_effect = lambda _: replace(scene, ego_box=None, camera_mode="third_person",
         camera_issue=("rear_lights_unconfirmed" if "/cmenu" in issued and "menu_enter" not in issued
                       else None if turns else "oblique_ego_view"))
-    monkeypatch.setattr(drive, "Perception", lambda *args: model)
+    monkeypatch.setattr(drive, "Perception", lambda *args, **kwargs: model)
     meter = Mock()
     meter.read.return_value = 0
     meter.ocr.side_effect = lambda *a, **kw: ([["Заказ №123 принят", .99]], 0) if "menu_enter" in issued else ([], 0)
@@ -1101,14 +1102,20 @@ def test_stall_reverses_towards_asphalt_and_cancels_on_rear_obstacle(config):
     assert tick(1.9).reason == "recovery_stop"
 
 
-@pytest.mark.parametrize("offset", [.55, .80])
+@pytest.mark.parametrize("far_right", [75, 90])
 @pytest.mark.parametrize("mode", ["drive", "join_road"])
-def test_curve_returns_inside_paved_edge(config, offset, mode):
+def test_curve_returns_inside_paved_edge(config, far_right, mode):
+    from src.ai_perception import lane_geometry
     mask = np.zeros((120, 200), np.uint8)
-    mask[:, 20:114] = 1
-    scene = Scene(mask, mask*0, Lane((160, 45), offset, .8), [], "CPU", 1)
+    cv2.fillPoly(mask, [np.array([(40,119),(145,119),(far_right,30),(0,30)])], 1)
+    # Compute from actual asphalt; the former fixture assigned a right-hand
+    # target to a left-hand mask, encoding the inverse-sign bug in the test.
+    scene = Scene(mask, mask*0, lane_geometry(mask, mask*0), [], "CPU", 1)
+    assert scene.lane.lane_offset < -.35
     hud = replace(ROAD, nav=Navigation(.60, has_route_line=True))
-    motion = TaxiPlanner(config).decide(scene, hud, Intent(mode), 15, 0)
+    planner = TaxiPlanner(config)
+    for t in (0., .1, .2):
+        motion = planner.decide(scene, hud, Intent(mode), 15, t)
     assert motion.steer < 0 and 0 < motion.target <= config["driving"]["yard_speed"]
     mask[:] = 0
     assert TaxiPlanner(config).decide(scene, hud, Intent(mode), 15, .1).target == 0
@@ -1126,7 +1133,7 @@ def test_recovery_holds_through_forward_mask_loss_and_limits_attempts(config):
     assert tick(1.3).target == 0
     for start in [1.7, 4.7, 7.7]:
         reverse = tick(start)
-        assert reverse.reason == "stuck_reverse" and reverse.steer < 0
+        assert reverse.reason == "stuck_reverse" and reverse.steer > 0
         assert reverse.reverse_until == pytest.approx(start+1.2)
         assert tick(start+1.1).reason == "stuck_reverse"
         assert tick(start+1.3).reason == "recovery_stop"

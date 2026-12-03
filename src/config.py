@@ -68,10 +68,17 @@ def load_config(path=DEFAULT_CONFIG):
             and all(0 <= preflight[k] < 1 for k in ("min_hp", "min_fuel"))):
         raise ValueError("Invalid preflight settings")
     camera = config.setdefault("camera", {})
+    perception = config.setdefault("perception", {})
+    if type(perception.setdefault("surface_refinement", True)) is not bool:
+        raise ValueError("perception.surface_refinement must be boolean")
     camera.setdefault("mode", "third_person")
     camera.setdefault("auto_align", True)
     camera.setdefault("require_taillights", True)
     camera.setdefault("strict_corridor", False)
+    camera.setdefault("axial_profile", "dark_body")
+    camera.setdefault("axial_tolerance", .025)
+    if camera["axial_profile"] not in (None, "dark_body") or not .01 <= camera["axial_tolerance"] <= .04:
+        raise ValueError("Invalid camera axial profile")
     camera.setdefault("continuous_search", True)
     camera.setdefault("search_timeout_seconds", 20.)
     if any(type(camera[key]) is not bool for key in ("auto_align", "require_taillights", "strict_corridor", "continuous_search")):

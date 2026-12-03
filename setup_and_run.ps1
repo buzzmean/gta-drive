@@ -30,7 +30,8 @@ try {
     New-Item models -ItemType Directory -Force | Out-Null
     $models = @(
         @('yolov8n.onnx','https://huggingface.co/webml/yolov8n/resolve/85bc8d7ab30d4065a41909d756c42819b67b4388/onnx/yolov8n.onnx','190ba5f1e61411a001683e349d6b2cdb0804c0dc67a5e34cd8ff6fd00ee54b4d'),
-        @('twinlitenet.onnx','https://raw.githubusercontent.com/harrylal/TwinLiteNet-onnxruntime/d3fa3d453f31094d6f991d43efb41142204cb873/models/best.onnx','f505b56bd7c9e4e38b2928373aa4daa191a9a398e07e1fb340024b9ce84d4285')
+        @('twinlitenet.onnx','https://raw.githubusercontent.com/harrylal/TwinLiteNet-onnxruntime/d3fa3d453f31094d6f991d43efb41142204cb873/models/best.onnx','f505b56bd7c9e4e38b2928373aa4daa191a9a398e07e1fb340024b9ce84d4285'),
+        @('segformer_b0_cityscapes.onnx','https://huggingface.co/Xenova/segformer-b0-finetuned-cityscapes-512-1024/resolve/498e4add74041c22a9908388f600d836d57f06ea/onnx/model.onnx','ffd5ceb33f7c7a969bc69d3ad7ab06017de15c42085e7ed10be8ed8d23b10fec')
     )
     foreach ($entry in $models) {
         $dest = Join-Path 'models' $entry[0]

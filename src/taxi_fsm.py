@@ -91,6 +91,10 @@ class TaxiFSM:
         self.engine_wait = None
         self.engine_attempted_order = None
         self.camera_calibrated = False
+        self.camera_realignments = 0
+        self.route_only = False
+        self.route_arrival_frames = 0
+        self.route_arrival_stamp = None
         self.camera_loss_frames = 0
         self.rear_lights_missing_since = None
 
@@ -293,6 +297,13 @@ class TaxiFSM:
                 else:
                     expired = self.camera_loss_frames >= 3
                 if expired:
+                    if issue in ("rear_axis_left", "rear_axis_right") and self.camera_realignments < 2:
+                        self.camera_realignments += 1
+                        # Preserve order/leg; CALIBRATE first waits for fresh
+                        # zero speed, then permits the bounded camera worker.
+                        self.invalidate()
+                        self.begin_camera_check()
+                        return Intent("camera_align")
                     return self.pause("camera_misaligned")
                 return Intent("camera_align")
         if not self.camera["auto_align"]:
@@ -326,6 +337,9 @@ class TaxiFSM:
             self.cycle_view_now = True
             self.view_ready_at = self.next_camera_attempt
             return Intent("camera_align", "cycle_camera")
+        if issue in ("rear_axis_left", "rear_axis_right"):
+            self.next_camera_attempt = now+self.camera["settle_seconds"]
+            return Intent("camera_align", "camera_axis_left" if issue.endswith("left") else "camera_axis_right")
         fine = near_axis or (issue not in ("oblique_ego_view", "rear_lights_unconfirmed")
                 and lane_offset is not None and abs(lane_offset) <= .35)
         return Intent("camera_align", "camera_fine" if fine else "camera_coarse")
@@ -532,6 +546,8 @@ class TaxiFSM:
         # A scoped server receipt is independent of the motion/arrival timer.
         if (confirmed and event.stage in ("picked_up", "resumed_recipient")
                 and self.state in (State.PICKUP, State.DRIVE_TO_PICKUP)):
+            if self.route_only and event.stage == "picked_up" and self.arrival_armed:
+                return self.pause("route_destination_reached")
             return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
         if self.on_delivery_leg or self.phase == "UTURN":
             camera_intent = self.camera_guard(camera_issue, now, lane_offset, near_axis)
@@ -561,6 +577,8 @@ class TaxiFSM:
             if self.paid_order != self.order_id:
                 self.paid_order = self.order_id
                 self.paid_orders += 1
+            if self.route_only and self.arrival_armed:
+                return self.pause("route_destination_reached")
             if not self.foot_active:
                 self.control_ready = False
                 return self.enter(State.COMPLETE, now)
@@ -571,9 +589,19 @@ class TaxiFSM:
             # reading can start the bounded wait for server confirmation.
             if not stopped:
                 return Intent()
+            if self.route_only:
+                if self.route_arrival_stamp is None or not 0 < now-self.route_arrival_stamp <= self.preflight["max_gap"]:
+                    self.route_arrival_frames = 0
+                self.route_arrival_stamp = now
+                self.route_arrival_frames += 1
+                if self.route_arrival_frames >= 3:
+                    return self.pause("route_destination_reached")
+                return Intent()
             if self.state == State.DRIVE_TO_PICKUP:
                 return self.enter(State.PICKUP, now, "wait")
             return self.phase_to("deliver", now)
+        self.route_arrival_stamp = None
+        self.route_arrival_frames = 0
         if self.state == State.PICKUP or self.phase == "deliver":
             pickup = self.state == State.PICKUP
             expected = "picked_up" if pickup else "paid"

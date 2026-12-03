@@ -15,7 +15,9 @@
   "order_receipts": {
     "profile": "amazing_0450"
   },
+  "perception": {"surface_refinement": true},
   "camera": {
+    "axial_profile": "dark_body", "axial_tolerance": 0.025,
     "mode": "third_person", "auto_align": true, "require_taillights": true, "strict_corridor": false,
     "ego_mask_xyxy": [0.37, 0.42, 0.65, 0.84],
     "coarse_dx": 480,

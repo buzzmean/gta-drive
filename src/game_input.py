@@ -138,7 +138,7 @@ def open_gamepad(factory=None, *, required=False, settings=None):
         return None
 
 
-MOUSE_TURNS = ("camera_coarse", "camera_fine")
+MOUSE_TURNS = ("camera_coarse", "camera_fine", "camera_axis_left", "camera_axis_right")
 
 
 class ActionCancelled(Exception):
@@ -270,11 +270,16 @@ class GameActions:
             move.value.mi.dwFlags = 0x0001
             move.value.mi.dx = round(dx*(i+1)/steps)-round(dx*i/steps)
             self._send(move)
+            account = getattr(self, "camera_account", None)
+            if account is not None:
+                account(abs(move.value.mi.dx))
             self._hold(self.cfg["camera"]["mouse_step_interval"])
 
     def execute(self, action, frame, origin):
         if action in MOUSE_TURNS:
-            if self.cfg["camera"]["continuous_search"] and self.camera_feedback is not None:
+            if action in ("camera_axis_left", "camera_axis_right"):
+                self.turn_camera(self.cfg["camera"]["fine_dx"] * (-1 if action.endswith("left") else 1))
+            elif self.cfg["camera"]["continuous_search"] and self.camera_feedback is not None:
                 self.search_camera()
             else:
                 self.turn_camera(self.cfg["camera"]["fine_dx" if action == "camera_fine" else "coarse_dx"])
@@ -363,7 +368,7 @@ class InputWorker:
         self.camera_seconds = 0.
 
     def account_camera(self, dx):
-        self.camera_units += dx
+        self.camera_units += abs(dx)
 
     def observe_chat(self, visible, captured):
         self.chat_visible_until = captured + .25 if visible else 0.

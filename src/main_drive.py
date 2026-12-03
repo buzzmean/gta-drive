@@ -56,6 +56,7 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("taxi", "lane"), help="Default: taxi (lane with --route)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--paid-goal", type=int, default=0, help="Pause after this many confirmed payments and returns to vehicle")
+    parser.add_argument("--route-only", action="store_true", help="Stop at the current delivery destination; no exit or loading actions")
     parser.add_argument("--tick-log", type=Path, default=Path("logs/ticks.jsonl"))
     parser.add_argument("--video", type=Path)
     parser.add_argument("--ai-preview", action="store_true")
@@ -81,17 +82,22 @@ def main(argv=None):
     hud.warm_up()
     speeds = SpeedHistory()
     lane_missing_since = None
-    ai = Perception(args.models, args.cpu, args.fov)
+    print("Warming ONNX models before enabling input...",flush=True)
+    ai = Perception(args.models, args.cpu, args.fov,
+                    surface=taxi and cfg["perception"]["surface_refinement"], warmup=True)
     route, roi = RouteFollower.load(args.route) if args.route else (None, None)
     if taxi:
         ai.camera_mode = cfg["camera"]["mode"]
         ai.auto_align = cfg["camera"]["auto_align"]
         ai.require_taillights = cfg["camera"]["require_taillights"]
+        ai.axial_profile = cfg["camera"]["axial_profile"]
+        ai.axial_tolerance = cfg["camera"]["axial_tolerance"]
         ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
         taxi_hud = HUDPerception(cfg)
         vitals = VitalFilter()
         vitals_epoch = None
         mission = TaxiFSM(cfg)
+        mission.route_only = args.route_only
         receipts = ScreenReceipts.from_config(cfg, hud.ocr)
         landmarks = DeliveryLandmarks()
         planner = TaxiPlanner(cfg)
@@ -104,6 +110,7 @@ def main(argv=None):
         frame_id = 0
         manual = None
         previous_view = None
+        scene_capture_time = None
         if preview:
             control = None
             if taxi:
@@ -169,6 +176,9 @@ def main(argv=None):
             ai.allow_rear_tracking = bool(taxi and control is not None and control.active
                                           and control.epoch == previous_epoch and mission.control_ready)
             scene = ai.analyze(frame)
+            flow_dt = captured-scene_capture_time if scene_capture_time is not None else 0.
+            flow_per_s = (scene.visual_motion/flow_dt if scene.visual_motion is not None and 0 < flow_dt <= .6 else None)
+            scene_capture_time = captured
             model_time = monotonic()
             if taxi:
                 raw_hud = taxi_hud.read(frame, scene.objects, vehicle_hud=reading is not None,
@@ -314,6 +324,8 @@ def main(argv=None):
                         worker.slow_turn.clear()
                     if scene.camera_issue is None:
                         worker.end_turn.set()
+                    elif pending[0] in ("camera_coarse", "camera_fine") and scene.camera_issue in ("rear_axis_left", "rear_axis_right"):
+                        worker.end_turn.set()
                     elif not cfg["camera"]["continuous_search"] and pending[0] == "camera_coarse" and scene.camera_near_axis:
                         worker.end_turn.set()
                     if reading != 0 or instruments.dialog_open:
@@ -373,10 +385,13 @@ def main(argv=None):
                          State.DRIVE_TO_DROPOFF: 3, State.COMPLETE: 4}.get(mission.state, 0)
                 following_route = mission.on_delivery_leg or (mission.state == State.REFUEL and mission.phase in ('navigate', 'queue'))
                 moving = (following_route and reading is not None and reading >= 3
-                          and scene.visual_motion is not None and scene.visual_motion >= 1
-                          and instruments.nav.has_route_line and not scene.camera_misaligned)
+                          and flow_per_s is not None and flow_per_s >= cfg["driving"]["recovery_flow_px_per_s"]
+                          and not scene.camera_misaligned)
+                destination = instruments.destination
+                expected_leg = "recipient" if mission.state == State.DRIVE_TO_DROPOFF else "sender"
+                progress_metres = (destination.metres if destination is not None and destination.leg == expected_leg else None)
                 control.observe_progress(previous_epoch, captured, mission.order_id, stage, moving,
-                                         instruments.nav.route_bits)
+                                         instruments.nav.route_bits, progress_metres)
                 if motion.reason != "lane_lost":
                     lane_missing_since = None
                 elif lane_missing_since is None:
@@ -402,6 +417,10 @@ def main(argv=None):
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
+                           camera_axis_error=scene.camera_axis_error,
+                           route_path=instruments.nav.route_path[::max(1,len(instruments.nav.route_path)//16)],
+                           visual_motion_per_s=flow_per_s, route_only=mission.route_only,
+                           refined_road_ratio=scene.refined_road_ratio,
                            camera_loss_frames=mission.camera_loss_frames,
                            rear_lights_missing_s=(None if mission.rear_lights_missing_since is None else
                                                   max(0., mission_time-mission.rear_lights_missing_since)),

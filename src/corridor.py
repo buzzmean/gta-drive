@@ -136,6 +136,45 @@ def wide_rear_visible(frame, box):
     return paired_tail_lights(frame, box)
 
 
+def rear_body_profile(frame):
+    """Signed silhouette offset for the current dark vehicle profile.
+
+    Rear lamps establish front/back separately. Several value thresholds keep
+    dark road connected to the body at night from becoming a vehicle outline.
+    An ambiguous/missing outline is unknown, never an aligned observation.
+    This profile is intentionally not an orientation classifier for every car.
+    """
+    image = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
+    value = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 2]
+    offsets = []
+    boxes = []
+    for threshold in (20, 25, 30, 40, 55):
+        dark = (value < threshold).astype(np.uint8)
+        dark[:81] = dark[248:] = 0
+        dark[:, :120] = dark[:, 360:] = 0
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+        votes = np.bincount(labels[145:190, 222:258].ravel(), minlength=count)
+        votes[0] = 0
+        selected = int(votes.argmax())
+        x, y, width, height, area = stats[selected]
+        if (votes[selected] <= 100 or not 120 < x < x+width < 360
+                or not 81 < y < y+height < 248 or not 40 < width < 190
+                or not 35 < height < 145 or area <= .35*width*height):
+            continue
+        offsets.append((x+width/2-240)/480)
+        boxes.append((int(x),int(y),int(x+width),int(y+height)))
+    # One threshold can isolate a headrest/roof instead of the full body.
+    if len(offsets) < 2:
+        return None, None
+    box = max(boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
+    h,w = frame.shape[:2]
+    return float(np.median(offsets)), tuple(round(v*scale) for v,scale in zip(box,(w/480,h/270,w/480,h/270)))
+
+
+def rear_axis_error(frame):
+    return rear_body_profile(frame)[0]
+
+
 def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_taillights=True, *, warm=False):
     h, w = road.shape
     if box:

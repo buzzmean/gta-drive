@@ -21,10 +21,13 @@ from .taxi_fsm import Intent, State, TaxiFSM
 
 def replay(path, times=None, *, config=None):
     cfg = load_config() if config is None else config
-    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True,
+                    surface=cfg["perception"]["surface_refinement"])
     ai.camera_mode = cfg["camera"]["mode"]
     ai.auto_align = cfg["camera"]["auto_align"]
     ai.require_taillights = cfg["camera"]["require_taillights"]
+    ai.axial_profile = cfg["camera"]["axial_profile"]
+    ai.axial_tolerance = cfg["camera"]["axial_tolerance"]
     ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()
     meter.warm_up()

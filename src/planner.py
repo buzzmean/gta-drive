@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows
+from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate
 from .control import STEER_DEAD_ZONE
 
 
@@ -105,13 +105,16 @@ class TaxiPlanner:
         return correction + heading + weight*gps
 
     @staticmethod
-    def on_road(scene):
+    def on_road(scene, *, joining=False):
         road = scene.drivable_area
         h, w = road.shape
         far, near = visible_road_rows(scene) if scene.camera_mode == "third_person" else (int(.50*h), int(.72*h))
         front = road[max(0, far):max(0, near), int(.38*w):int(.62*w)]
         if scene.lane is None:
             return False
+        if joining:
+            return bool(not scene.camera_misaligned and abs(scene.lane.lane_offset) <= .25
+                        and forward_candidate(scene, 0).state == Corridor.CONFIRMED)
         return bool((front.size and front.mean() >= .30)
                     or forward_candidate(scene, int(np.sign(scene.lane.lane_offset))).state == Corridor.CONFIRMED)
 
@@ -158,8 +161,9 @@ class TaxiPlanner:
 
     def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True,
                speed_estimated=False, throttle_applied=False):
-        if self.last_decision is not None and not 0 <= now-self.last_decision <= .6:
+        if self.last_decision is not None and not 0 < now-self.last_decision <= .6:
             self.demand_since = None
+            self.pending, self.confirmations = None, 0
         self.last_decision = now
         candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
                       for d in (0, -1, 1)]
@@ -223,9 +227,18 @@ class TaxiPlanner:
         following = mode in ("drive", "join_road")
         lane = scene.lane
         offset = lane.lane_offset if lane else 0.
-        edge = following and lane is not None and abs(offset) > self.d["edge_return_offset"]
+        parking_access = (mode == "join_road" and not self.strict_corridor and 0 not in available
+                          and not any(curved_pavement(scene, side) for side in available))
+        if parking_access:
+            access = [parking_side_candidate(scene, d) for d in (-1, 1)]
+            available = {c.direction for c in access if c.state == Corridor.CONFIRMED}
+            self.diagnostics["parking_access"] = [vars(c) for c in access]
+            parking_access = bool(available)
+        # A courtyard lane offset points toward a visible patch; it is not
+        # evidence that a moving car has overshot the edge of a road.
+        edge = following and not parking_access and lane is not None and abs(offset) > self.d["edge_return_offset"]
         return_side = -int(np.sign(offset)) if edge else 0
-        if following and lane and abs(offset) > .08:
+        if following and lane and abs(offset) > .08 and available:
             self.road_side = return_side or int(np.sign(offset))
         recovering_leg = recovery_enabled and (following or mode == "uturn")
         can_reverse = recovering_leg and not speed_estimated
@@ -343,7 +356,7 @@ class TaxiPlanner:
                 self.confirmations = 0
             self.choice = None
             self.confirmations += 1
-            if self.strict_corridor and self.confirmations < 3:
+            if (self.strict_corridor or parking_access) and self.confirmations < 3:
                 self.diagnostics["reason"] = "confirming_exit"
                 return Motion(reason="confirming_exit")
             self.choice = preferred
@@ -384,15 +397,18 @@ class TaxiPlanner:
             blend = min(1., (abs(offset)-self.d["edge_return_offset"])/.10)
             steer = float(np.clip(-offset*self.d["offset_weight"]*blend, -limit, limit)) if return_side in available else 0.
             target = min(target, 10 if short_return else self.d["yard_speed"])
-        elif following and abs(steer) > .15 and not curved_pavement(scene, int(np.sign(steer))):
+        elif following and not parking_access and abs(steer) > .15 and not curved_pavement(scene, int(np.sign(steer))):
             # A centered clear strip permits going straight, not turning through an edge.
             if 0 not in available:
                 return stop("no_confirmed_exit")
             steer = 0.
             target = min(target, self.d["yard_speed"])
-        if following and lane and not edge and offset*steer > 0:
+        if following and lane and not edge and not parking_access and offset*steer > 0:
             # Taper outward input to zero before entering the edge-return band.
             steer *= min(1., (self.d["edge_return_offset"]-abs(offset))/.05)
+        if parking_access:
+            steer = direction*.45
+            target = min(target, self.d["parking_access_speed"])
         if not nav.has_route_line:
             target = min(target, self.d["yard_speed"])
         if nav.near_checkpoint:

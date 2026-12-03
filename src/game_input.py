@@ -60,6 +60,8 @@ class GameActions:
         self.chat_open = Event()
         self.cleanup_allowed = allowed
         self.chat_visible = lambda: False
+        self.camera_feedback = None
+        self.search_exhausted = False
 
     def _check(self):
         if not self.allowed():
@@ -179,7 +181,10 @@ class GameActions:
 
     def execute(self, action, frame, origin):
         if action in MOUSE_TURNS:
-            self.turn_camera(self.cfg["camera"]["fine_dx" if action == "camera_fine" else "coarse_dx"])
+            if self.cfg["camera"]["continuous_search"] and self.camera_feedback is not None:
+                self.search_camera()
+            else:
+                self.turn_camera(self.cfg["camera"]["fine_dx" if action == "camera_fine" else "coarse_dx"])
         elif action == "cycle_camera":
             self._key(0x2F)
         elif action.startswith("/"):
@@ -213,6 +218,35 @@ class GameActions:
             h, w = frame.shape[:2]
             self.click_left(origin[0]+round(x*(w-1)), origin[1]+round(y*(h-1)))
 
+    def search_camera(self):
+        """Continuous cancellable motion; the frame producer controls its rate.
+
+        A small velocity ramp avoids abrupt changes at coarse/fine boundaries.
+        The budget survives candidate interruptions within one calibration.
+        """
+        from pynput._util.win32 import INPUT
+        camera = self.cfg["camera"]
+        deadline = monotonic()+self.camera_time_left()
+        velocity, remainder = 0., 0.
+        while self.camera_remaining() > 0 and monotonic() < deadline:
+            self._check()
+            goal = camera["mouse_step_units"]
+            if self.camera_feedback():
+                goal *= camera["fine_dx"]/camera["coarse_dx"]
+            velocity += max(-1., min(1., goal-velocity))
+            remainder += velocity
+            dx = min(int(remainder), self.camera_remaining())
+            remainder -= dx
+            if dx:
+                move = INPUT(type=INPUT.MOUSE)
+                move.value.mi.dwFlags = 0x0001
+                move.value.mi.dx = dx
+                self._send(move)
+                self.camera_account(dx)
+            self._hold(camera["mouse_step_interval"])
+        self._check()
+        self.search_exhausted = True
+
 class InputWorker:
     """One in-flight action. Only the producer thread submits or polls it."""
 
@@ -223,10 +257,20 @@ class InputWorker:
         self.closing = Event()
         self.cancelled = Event()
         self.end_turn = Event()
+        self.slow_turn = Event()
+        self.camera_exhausted = Event()
+        self.reset_camera_search()
         self.chat_open = Event()
         self.pending = None
         self.valid_until = 0.
         self.chat_visible_until = 0.
+
+    def reset_camera_search(self):
+        self.camera_units = 0
+        self.camera_seconds = 0.
+
+    def account_camera(self, dx):
+        self.camera_units += dx
 
     def observe_chat(self, visible, captured):
         self.chat_visible_until = captured + .25 if visible else 0.
@@ -239,6 +283,11 @@ class InputWorker:
 
         self.cancelled.clear()
         self.end_turn.clear()
+        self.camera_exhausted.clear()
+        if action == "camera_fine":
+            self.slow_turn.set()
+        else:
+            self.slow_turn.clear()
 
         def allowed():
             return (not self.cancelled.is_set() and not self.closing.is_set() and not self.end_turn.is_set() and self.control.input_allowed(epoch)
@@ -252,12 +301,24 @@ class InputWorker:
                 actions.chat_open = self.chat_open
                 actions.cleanup_allowed = allowed
                 actions.chat_visible = lambda: monotonic() <= self.chat_visible_until
+                actions.camera_feedback = self.slow_turn.is_set
+                actions.camera_account = self.account_camera
+                camera = self.config.get("camera", {})
+                actions.camera_remaining = lambda: camera["coarse_dx"]*camera["max_attempts"]-self.camera_units
+                actions.camera_time_left = lambda: max(0., camera["search_timeout_seconds"]-self.camera_seconds)
                 if self.chat_open.is_set():
                     actions.close_owned_chat()
                     if self.chat_open.is_set():
                         raise ActionCancelled()
                 if action != "close_chat":
-                    actions.execute(action, frame, origin)
+                    started = monotonic()
+                    try:
+                        actions.execute(action, frame, origin)
+                    finally:
+                        if action in MOUSE_TURNS:
+                            self.camera_seconds += monotonic()-started
+                    if getattr(actions, "search_exhausted", False) is True:
+                        self.camera_exhausted.set()
                 return True
             except OSError as exc:
                 print(f'Input failed: {exc}', flush=True)

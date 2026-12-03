@@ -655,7 +655,8 @@ def test_macro_scan_codes_coordinate_origin_and_cancellation(config):
     with pytest.raises(ActionCancelled):
         GameActions(lambda: False,config).unlock_doors()
 
-def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_path):
+@pytest.mark.parametrize("search_exhausted", [False, True])
+def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_path, search_exhausted):
     from src import main_drive as drive
     monkeypatch.setattr(drive, "vehicle_hud_visible", lambda frame: True)
     from contextlib import nullcontext
@@ -700,6 +701,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
                              gamepad=None, submit=Mock(side_effect=samples.append), observe_speed=Mock(),
                              pause_reason=None, observe_progress=Mock(), input_allowed=lambda epoch: True, throttle_released=lambda: True, consume_throttle=lambda: False)
     driver.done.is_set.return_value = False
+    driver.pause = Mock(side_effect=lambda *a: setattr(driver.done.is_set, "return_value", True))
     monkeypatch.setattr(drive, "Control", lambda *args, **kwargs: nullcontext(driver))
     def execute(action, frame, origin):
         issued.append(action)
@@ -708,11 +710,17 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
         if action in ("camera_fine", "camera_coarse"):
             sleep(.75)
             turns.append(True)
+            actions.search_exhausted = search_exhausted
     actions = Mock()
     actions.execute.side_effect = execute
     monkeypatch.setattr(game_input, "GameActions", lambda *args: actions)
     log = tmp_path / "ticks.jsonl"
     drive.main(["--tick-log", str(log)])
+    if search_exhausted:
+        assert issued == ["camera_coarse"]
+        driver.pause.assert_called_once_with("camera_misaligned", 0)
+        assert all(sample.target == 0 for sample in samples)
+        return
     assert issued == ["camera_coarse", "/cmenu", "select_delivery", "menu_enter"]
     assert sum(sample.reason == "input_pending" for sample in samples) >= 5
     for previous, current in zip(samples, samples[1:]):

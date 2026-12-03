@@ -63,7 +63,9 @@ def load_config(path=DEFAULT_CONFIG):
     camera.setdefault("auto_align", True)
     camera.setdefault("require_taillights", True)
     camera.setdefault("strict_corridor", False)
-    if any(type(camera[key]) is not bool for key in ("auto_align", "require_taillights", "strict_corridor")):
+    camera.setdefault("continuous_search", True)
+    camera.setdefault("search_timeout_seconds", 20.)
+    if any(type(camera[key]) is not bool for key in ("auto_align", "require_taillights", "strict_corridor", "continuous_search")):
         raise ValueError("Camera switches must be booleans")
     left, top, right, bottom = camera.setdefault("ego_mask_xyxy", DEFAULT_EGO_MASK)
     if not (0 < left < .5 < right < 1 and .36 <= top < bottom <= 1):
@@ -80,11 +82,14 @@ def load_config(path=DEFAULT_CONFIG):
             and all(type(camera[k]) is int for k in ("fine_dx", "coarse_dx"))
             and 0 < camera["fine_dx"] < camera["coarse_dx"] <= 1000
             and .3 <= camera["settle_seconds"] <= 2
+            and 1 <= camera["search_timeout_seconds"] <= 30
             and .05 <= camera["search_pause_seconds"] <= .5
             and type(camera["mouse_step_units"]) is int and 1 <= camera["mouse_step_units"] <= 30
             and .004 <= camera["mouse_step_interval"] <= .05):
         raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
+    if not 0 < d.setdefault("parking_access_speed", 12) <= 14:
+        raise ValueError("Invalid parking access speed")
     if not (.15 < d.setdefault("edge_return_offset", .35) < 1
             and type(d.setdefault("max_reverse_attempts", 3)) is int and d["max_reverse_attempts"] > 0):
         raise ValueError("Invalid edge return or recovery settings")

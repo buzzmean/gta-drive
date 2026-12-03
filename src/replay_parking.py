@@ -72,7 +72,7 @@ def replay(path, times=None, *, config=None):
                     hud = replace(hud, destination=receipts.hud.destination(frame, leg))
                     hud = replace(hud, foot=landmarks.read(frame, scene, replace(raw, destination=hud.destination), speed if speeds.last_valid == t else None, mission))
             intent = mission.update(hud, speed if speeds.last_valid == t else None, t,
-                                    on_road=planner.on_road(scene), event=event,
+                                    on_road=planner.on_road(scene, joining=mission.phase == "JOIN_ROAD"), event=event,
                                     accepted=receipts is not None and receipts.accepted(mission.order_id+1, t),
                                     # Offline inference does not age the video frame.
                                     # Freshness and gaps use the media clock t;

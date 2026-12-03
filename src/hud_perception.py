@@ -292,6 +292,7 @@ class VitalFilter:
         self.bars = {name: deque(maxlen=3) for name in ("health", "fuel")}
         self.accepted = {}
         self.rising = {}
+        self.transient_drop = {}
 
     def update(self, hud, now, *, service=None):
         result = {}
@@ -302,6 +303,7 @@ class VitalFilter:
                 history.clear()
                 self.accepted.pop(name, None)
                 self.rising.pop(name, None)
+                self.transient_drop.pop(name, None)
             if value is None:
                 self.rising.pop(name, None)
                 result[name] = None
@@ -311,7 +313,16 @@ class VitalFilter:
             values = [v for _, v in history]
             current = median(values) if len(values) == 3 else value
             baseline = self.accepted.get(name, current)
-            if primed and name != service and current > baseline+.003*dt:
+            # A brief occlusion can push the median down for two frames. Do
+            # not treat recovery to the previously trusted level as a refill
+            # or repair and hold that artificial low value for eight seconds.
+            if primed and current < baseline:
+                self.transient_drop.setdefault(name, (now, baseline))
+            drop = self.transient_drop.get(name)
+            recovering = bool(drop and now-drop[0] <= .6 and baseline < current <= drop[1]+.025)
+            if drop and (now-drop[0] > .6 or (recovering and current >= drop[1]-.025)):
+                self.transient_drop.pop(name, None)
+            if primed and name != service and not recovering and current > baseline+.003*dt:
                 start, level = self.rising.get(name, (now, current))
                 if abs(current-level) > .025:
                     start, level = now, current

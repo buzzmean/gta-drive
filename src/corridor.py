@@ -281,3 +281,32 @@ def wide_turn_surface(scene, direction):
         if not patch.size or np.any(patch.mean(axis=1) < .85):
             return False
     return True
+
+
+def parking_side_candidate(scene, direction):
+    """Connected near-ground path beside the body, not a distant side patch.
+
+    The centre above the roof can be unsegmented in a courtyard. Check a
+    continuous vehicle-width strip from the adjacent near ground to the
+    visible apron. Parking-bay paint does not invalidate this access path.
+    """
+    if scene.camera_issue or scene.camera_mode != "third_person":
+        return Candidate(direction, Corridor.UNKNOWN, scene.camera_issue or "parking_view_unknown")
+    road = scene.drivable_area
+    h, w = road.shape
+    left, roof, right, bottom = scene.ego_mask
+    edge = left if direction < 0 else right
+    far, near = int((roof-.06)*h), int(min(.82, bottom-.04)*h)
+    if far < 0 or near <= far:
+        return Candidate(direction, Corridor.UNKNOWN, "parking_path_unseen")
+    for y in range(far, near+1):
+        fraction = (y-far)/(near-far)
+        center = edge + direction*(.04+.08*fraction)
+        lo, hi = int((center-.04)*w), int((center+.04)*w)
+        if lo < 0 or hi > w or hi <= lo or road[y, lo:hi].mean() < .70:
+            return Candidate(direction, Corridor.UNKNOWN, "parking_path_gap")
+        for obj in scene.objects:
+            x, top, width, height = obj.box
+            if obj.name != "traffic light" and top <= y <= top+height and x < hi and x+width > lo:
+                return Candidate(direction, Corridor.BLOCKED, obj.name)
+    return Candidate(direction, Corridor.CONFIRMED, "connected_parking_apron")

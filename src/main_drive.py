@@ -212,7 +212,13 @@ def main(argv=None):
                 if completed is not None:
                     action, snapshot, issued, epoch = pending
                     pending = None
-                    trace.emit(issued, "input_applied" if completed else "input_cancelled", action=action)
+                    trace.emit(issued, "input_applied" if completed else "input_cancelled", action=action,
+                               camera_search_units=worker.camera_units, camera_search_seconds=worker.camera_seconds,
+                               camera_search_exhausted=worker.camera_exhausted.is_set())
+                    if completed and turning and worker.camera_exhausted.is_set():
+                        mission.pause("camera_misaligned")
+                        control.pause(mission.pause_reason, epoch)
+                        continue
                     if not completed and action == "exit_enter":
                         mission.pause("vehicle_input_uncertain")
                         control.pause(mission.pause_reason, epoch)
@@ -286,8 +292,16 @@ def main(argv=None):
                     mission.invalidate()
                 before = copy(mission)
                 if turning and pending is not None:
-                    if scene.camera_issue is None or (pending[0] == "camera_coarse" and scene.camera_near_axis):
+                    if scene.camera_near_axis:
+                        worker.slow_turn.set()
+                    else:
+                        worker.slow_turn.clear()
+                    if scene.camera_issue is None:
                         worker.end_turn.set()
+                    elif not cfg["camera"]["continuous_search"] and pending[0] == "camera_coarse" and scene.camera_near_axis:
+                        worker.end_turn.set()
+                    if reading != 0 or instruments.dialog_open:
+                        worker.cancelled.set()
                     if scene.camera_issue is None:
                         mission.camera_good_frames = min(2, mission.camera_good_frames+1)
                     else:
@@ -297,7 +311,7 @@ def main(argv=None):
                 else:
                     fsm_speed = reading if reading is None or mission.state in (State.CALIBRATE, State.TAKE_ORDER) else speed
                     intent = mission.update(instruments, fsm_speed, mission_time,
-                                            on_road=planner.on_road(scene),
+                                            on_road=planner.on_road(scene, joining=mission.phase == "JOIN_ROAD"),
                                             event=event, camera_issue=scene.camera_issue, near_axis=scene.camera_near_axis,
                                             vital_time=captured, input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
                                             lane_offset=scene.lane.lane_offset if scene.lane else None,
@@ -371,6 +385,7 @@ def main(argv=None):
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
+                           camera_search_units=worker.camera_units, camera_search_seconds=worker.camera_seconds,
                            dialog_open=instruments.dialog_open, menu_kind=instruments.menu_kind,
                            personal_work=instruments.personal_work, order_menu_active=mission.order_menu_active,
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
@@ -391,6 +406,8 @@ def main(argv=None):
                     if action == "close_menu" and not instruments.dialog_open:
                         continue
                     if action in MOUSE_TURNS:
+                        if mission.camera_attempts == 1:
+                            worker.reset_camera_search()
                         # Bounded, overwritten slots preserve rejected views for
                         # diagnosis even when NVIDIA recording is not running.
                         folder = args.tick_log.parent / "camera-align"

@@ -86,6 +86,71 @@ def test_smooth_camera_preserves_displacement_and_checks_each_small_step(dx):
     assert sum(delays) <= .33
 
 
+def test_continuous_camera_crosses_old_pulse_boundary_and_slows_without_stopping(monkeypatch):
+    from time import monotonic
+    from src.config import load_config
+    from src.game_input import GameActions, InputWorker
+    control = Mock()
+    control.input_allowed.return_value = True
+    worker = InputWorker(control, load_config())
+    packets = []
+    monkeypatch.setattr(GameActions, "_send", staticmethod(lambda e: packets.append(e.value.mi.dx)))
+
+    def observe_frame(self, duration):
+        # Frame producer reports near-axis, then the first verified rear view.
+        assert duration == .008
+        if len(packets) == 60:
+            worker.slow_turn.set()
+        if len(packets) == 100:
+            worker.end_turn.set()
+        self._check()
+
+    monkeypatch.setattr(GameActions, "_hold", observe_frame)
+    try:
+        worker.valid_until = monotonic()+2
+        worker.start("camera_coarse", None, None, 1)
+        assert worker.pending.result(timeout=1) is True
+        assert worker.poll() is True
+        assert len(packets) == 100 and sum(packets[:60]) > 480
+        assert max(packets[80:]) <= 4 and min(packets) > 0
+        assert all(abs(a-b) <= 2 for a, b in zip(packets, packets[1:]))
+        assert not worker.camera_exhausted.is_set()
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("limit", ["distance", "time", "focus", "lease"])
+def test_continuous_camera_is_bounded_and_cancellable(monkeypatch, limit):
+    from time import monotonic
+    from src.config import load_config
+    from src.game_input import GameActions, InputWorker
+    control = Mock()
+    control.input_allowed.return_value = True
+    cfg = load_config()
+    worker = InputWorker(control, cfg)
+    packets = []
+    monkeypatch.setattr(GameActions, "_send", staticmethod(lambda e: packets.append(e.value.mi.dx)))
+    def tick(self, duration):
+        if limit == "focus":
+            control.input_allowed.return_value = False
+        elif limit == "lease":
+            worker.valid_until = 0
+        self._check()
+    monkeypatch.setattr(GameActions, "_hold", tick)
+    try:
+        worker.valid_until = monotonic()+2
+        if limit == "time":
+            worker.camera_seconds = cfg["camera"]["search_timeout_seconds"]
+        if limit == "distance":
+            worker.camera_units = cfg["camera"]["max_attempts"]*cfg["camera"]["coarse_dx"]-25
+        worker.start("camera_coarse", None, None, 1)
+        assert worker.pending.result(timeout=1) is (limit in ("distance", "time"))
+        assert worker.camera_exhausted.is_set() is (limit in ("distance", "time"))
+        assert sum(packets) == (25 if limit == "distance" else 0 if limit == "time" else 1)
+    finally:
+        worker.close()
+
+
 def test_ocr_grace_uses_last_good_frame():
     speeds = SpeedHistory()
     assert speeds.update(20, 10.) == 20

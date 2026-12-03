@@ -17,6 +17,25 @@ def red_signal(frame, box):
     return count >= max(3, .025*w*h) and count > 2*np.count_nonzero(green)
 
 
+def junction_ahead(scene):
+    """A distant cross-road widens against the usual perspective taper.
+
+    This is only a reason to slow down; it never authorizes a turn.
+    """
+    road = cv2.resize(scene.drivable_area, (480,270), interpolation=cv2.INTER_NEAREST)
+    roof = scene.ego_mask[1]
+    def width(y):
+        row = road[y] > 0
+        edges = np.flatnonzero(np.diff(np.r_[False,row,False])).reshape(-1,2)
+        return max((right-left for left,right in edges if left <= .52*480 and right >= .48*480),default=0)/480
+    near = [width(y) for y in range(int((roof-.10)*270),int((roof-.04)*270))]
+    far = [width(y) for y in range(int(.12*270),int((roof-.14)*270))]
+    if not near or not far:
+        return False
+    base = float(np.median(near))
+    return base >= .12 and max(far) >= max(.40,1.35*base)
+
+
 def plan(scene, cruise, match, speed, frame=None):
     lane = scene.lane
     steer = lane.lane_offset + .7*lane.lane_heading if lane else 0.
@@ -86,6 +105,7 @@ class TaxiPlanner:
         self.reverse_from_demand = False
         self.reverse_steer = 0.
         self.behind_until = float("-inf")
+        self.junction_until = float("-inf")
         self.demand_since = self.last_decision = None
         self.forward_progress_m = 0.
         self.last_progress_speed = None
@@ -213,6 +233,9 @@ class TaxiPlanner:
         if appearance_access and self.access_frames < 3:
             return stop("confirming_exit")
         nav = hud.nav
+        if junction_ahead(scene):
+            self.junction_until = now+self.d["junction_hold_s"]
+        self.diagnostics["junction_ahead"] = now < self.junction_until
         desired = 0.
         turning = intent.motion == "uturn"
         if turning or (nav.has_route_line and nav.gps_angle is not None and abs(nav.gps_angle) >= .85):
@@ -503,6 +526,8 @@ class TaxiPlanner:
             reason = "appearance_supported_access"
         if scene.rear_view_tracked:
             target = min(target, 10.)
+        if now < self.junction_until:
+            target = min(target,self.d["junction_speed"])
         if can_reverse and speed <= 2 and target >= 10:
             if self.demand_since is None:
                 self.demand_since = now

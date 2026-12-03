@@ -99,6 +99,11 @@ def load_config(path=DEFAULT_CONFIG):
             and .004 <= camera["mouse_step_interval"] <= .05):
         raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
+    junction_speed = d.setdefault("junction_speed", 12.)
+    junction_hold = d.setdefault("junction_hold_s", 5.)
+    if (isinstance(junction_speed,bool) or not isinstance(junction_speed,(int,float)) or not 1 <= junction_speed <= 20
+            or isinstance(junction_hold,bool) or not isinstance(junction_hold,(int,float)) or not .5 <= junction_hold <= 10):
+        raise ValueError("Invalid driving junction limits")
     delay = d.setdefault("unknown_exit_recovery_s", 3.)
     if isinstance(delay, bool) or not isinstance(delay, (int,float)) or not 1 <= delay <= 10:
         raise ValueError("Invalid driving.unknown_exit_recovery_s")

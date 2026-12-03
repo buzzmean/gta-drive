@@ -460,7 +460,7 @@ def perspective_lane_tube(scene):
         return False
     road=scene.drivable_area
     h,w=road.shape
-    roof=scene.ego_mask[1]
+    roof=scene.view_roof if scene.view_roof is not None else scene.ego_mask[1]
     far=round(max(roof-.10,min(roof-.04,scene.lane.center[1]/h))*h)
     near=round((roof-.012)*h)
     if near-far < .025*h:
@@ -535,6 +535,8 @@ def forward_candidate(scene, direction, lookahead_m=35.):
                 break
         else:
             return Candidate(0, Corridor.CONFIRMED, "centered_lane_asphalt")
+    if direction == 0 and connected_forward_access(scene) is not None:
+        return Candidate(0,Corridor.CONFIRMED,"connected_forward_access")
     if direction == 0 and perspective_lane_tube(scene):
         return Candidate(0, Corridor.CONFIRMED, "perspective_lane_asphalt")
     if direction and scene.lane and direction*scene.lane.lane_offset > 0:
@@ -692,7 +694,7 @@ def junction_side_candidate(scene, direction):
     if scene.camera_issue or scene.observed_body is None or scene.camera_mode != "third_person":
         return Candidate(direction,Corridor.UNKNOWN,"junction_view_unknown")
     h,w=scene.drivable_area.shape
-    roof=scene.observed_body[1]/h-.03
+    roof=scene.view_roof if scene.view_roof is not None else scene.observed_body[1]/h-.03
     if not .38 <= roof <= .52:
         return Candidate(direction,Corridor.UNKNOWN,"junction_roof_unknown")
     road=scene.drivable_area
@@ -708,3 +710,99 @@ def junction_side_candidate(scene, direction):
     if candidate.state==Corridor.CONFIRMED:
         return Candidate(direction,Corridor.CONFIRMED,"junction_side_tube")
     return candidate
+
+
+def rear_landmarks(frame):
+    """Strict bilateral red lenses plus the bounded dark roof sign.
+
+    This is auxiliary geometry for an already calibrated delivery vehicle,
+    never an independent cold-start or front/back authorization.
+    """
+    h,w=frame.shape[:2]
+    pairs=[]
+    for width in (.48,.36,.26):
+        for shift in (0.,-.04,.04,.08):
+            x1,x2=int((.5+shift-width/2)*w),int((.5+shift+width/2)*w)
+            y1,y2=int(.42*h),int(.84*h)
+            crop=cv2.resize(frame[y1:y2,x1:x2],(256,160))[72:152]
+            hue,sat,val=cv2.split(cv2.cvtColor(crop,cv2.COLOR_BGR2HSV))
+            b,g,r=cv2.split(crop.astype(np.float32))
+            red=(((hue<=9)|(hue>=170))&(sat>=60)&(val>=20)&(r>1.3*g)&(r>1.22*b)).astype(np.uint8)
+            red=cv2.morphologyEx(red,cv2.MORPH_CLOSE,np.ones((1,3),np.uint8))
+            stats=cv2.connectedComponentsWithStats(red)[2][1:]
+            lenses=[(x+ww/2,y+hh/2,a,ww) for x,y,ww,hh,a in stats
+                    if 16<=a<=1600 and 10<=ww<=90 and ww>=hh]
+            for lx,ly,la,lw in lenses:
+                for rx,ry,ra,rw in lenses:
+                    span=(rx-lx)/256*(x2-x1)/w
+                    if (lx<134 and rx>128 and .14<=span<=.28 and abs(ly-ry)<=4
+                            and .65<la/ra<1.6 and .65<lw/rw<1.6):
+                        pairs.append(((x1+(lx+rx)/512*(x2-x1))/w,
+                                      (y1+(72+(ly+ry)/2)/160*(y2-y1))/h,span))
+    if not pairs:
+        return None
+    pose=np.median(pairs,axis=0)
+    sign=delivery_roof(frame)
+    if sign is None or abs(sign[0]+.5-pose[0])>=.06 or not .08<pose[1]-sign[1]<.30:
+        return None
+    return tuple(float(v) for v in pose), sign[0], sign[1]
+
+
+def delivery_roof(frame):
+    """Measure the bounded roof sign; this alone NEVER confirms orientation."""
+    image=cv2.resize(frame,(480,270),interpolation=cv2.INTER_AREA)
+    value=cv2.cvtColor(image,cv2.COLOR_BGR2HSV)[:,:,2]
+    dark=(value<55).astype(np.uint8)
+    dark[:95]=dark[155:]=0
+    dark[:,:160]=dark[:,330:]=0
+    signs=[]
+    for x,y,ww,hh,area in cv2.connectedComponentsWithStats(dark)[2][1:]:
+        if (160<x<x+ww<330 and 95<y<y+hh<155 and 25<ww<100 and 4<hh<25
+                and 2<ww/hh<6 and area>.5*ww*hh and abs(x+ww/2-240)<29):
+            signs.append((x,y,ww,hh))
+    if not signs:
+        return None
+    x,y,ww,hh=min(signs,key=lambda box:abs(box[0]+box[2]/2-240))
+    return float((x+ww/2)/480-.5),float(y/270)
+
+
+def connected_forward_access(scene):
+    """Trace current model-seeded asphalt above the observed vehicle roof.
+
+    Search only the small roof occlusion margin for a start, then require
+    every cross-section; stop at the first gap, never jump between islands.
+    """
+    if (scene.camera_issue or scene.access_road is None or scene.view_roof is None
+            or not .38<=scene.view_roof<=.52
+            or np.count_nonzero((scene.drivable_area>0)&(scene.access_road>0))<.006*scene.drivable_area.size):
+        return None
+    road=cv2.resize(np.maximum(scene.drivable_area,scene.access_road),(480,270),interpolation=cv2.INTER_NEAREST)
+    nearest=round((scene.view_roof-.012)*270)
+    far=round((scene.view_roof-.120)*270)
+    xs=np.arange(480)
+    shifts=np.arange(-2,3)
+    for near in range(nearest,nearest-7,-1):
+        costs=np.full(480,np.inf)
+        costs[230:251]=(xs[230:251]-240.)**2
+        parents=[]
+        for y in range(near,far-1,-1):
+            half=round(max(.010,.035-.0025*(near-y))*480)
+            coverage=np.convolve(road[y].astype(float),np.ones(2*half+1)/(2*half+1),mode="same")
+            valid=(coverage>=.85)&(xs>=.32*480)&(xs<=.68*480)
+            alternatives=np.stack([np.roll(costs,int(shift))+shift**2 for shift in shifts])
+            choice=np.argmin(alternatives,axis=0)
+            new=alternatives[choice,xs]+.05*(xs-240)**2
+            new[~valid]=np.inf
+            if not np.isfinite(new).any():
+                break
+            parents.append(xs-shifts[choice])
+            costs=new
+        if len(parents)<8:
+            continue
+        x=int(np.argmin(costs))
+        path=[]
+        for j in range(len(parents)-1,-1,-1):
+            path.append((x,near-j))
+            x=int(parents[j][x])
+        return tuple(reversed(path))
+    return None

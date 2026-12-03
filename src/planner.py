@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate, junction_side_candidate
+from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate, junction_side_candidate, connected_forward_access
 from .control import STEER_DEAD_ZONE
 
 
@@ -255,7 +255,7 @@ class TaxiPlanner:
         candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
                       for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
-        appearance_access = candidates[0].reason == "appearance_supported_asphalt"
+        appearance_access = candidates[0].reason in ("appearance_supported_asphalt","connected_forward_access")
         self.access_frames = self.access_frames+1 if candidates[0].state == Corridor.CONFIRMED and not scene.camera_issue else 0
         if appearance_access:
             available.intersection_update({0})
@@ -605,7 +605,13 @@ class TaxiPlanner:
                 steer = self.d["offset_weight"]*offset
         if appearance_access:
             target = min(target, 10.)
-            steer = 0.  # Only the straight strip has been verified.
+            steer = 0.  # Only the verified tube may guide slow access.
+            if candidates[0].reason=="connected_forward_access":
+                path=connected_forward_access(scene)
+                if path is not None:
+                    steer=float(np.clip(3*(2*path[-1][0]/480-1),-.18,.18))
+                    target=min(target,8.)
+                    self.diagnostics["access_path"]=path
             reason = "appearance_supported_access"
         if scene.rear_view_tracked:
             target = min(target, 10.)

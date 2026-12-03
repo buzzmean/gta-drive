@@ -12,7 +12,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .corridor import (hood_view_issue, third_person_issue, rear_body_profile, appearance_supported_pavement,
-                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity, orange_front_hood, perspective_lane_tube)
+                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity, orange_front_hood, perspective_lane_tube, rear_landmarks, BodyBounds, delivery_roof)
 from .config import DEFAULT_EGO_MASK
 from .road_surface import surface_tensor, surface_mask, refine_road
 
@@ -269,6 +269,8 @@ class Scene:
     camera_axis_locked: bool = False
     lane_geometry_held: bool = False
     observed_body: tuple | None = None
+    view_roof: float | None = None
+    camera_axis_source: str = "body"
 
     @property
     def camera_misaligned(self):
@@ -309,6 +311,7 @@ class Perception:
         self.rear_view = RearViewContinuity()
         self.rear_orientation_verified = False
         self.rear_axis_locked = False
+        self.rear_landmark_reference = None
         self.previous_lane = None
         self.previous_lane_stamp = float("-inf")
         self.fov = fov
@@ -370,6 +373,27 @@ class Perception:
             issue = "front_ego_view"
         rear_confirmed = bool(self.auto_align and self.require_taillights and issue is None)
         axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
+        axis_source="body"
+        if not self.allow_rear_tracking:
+            self.rear_landmark_reference=None
+        landmarks=rear_landmarks(frame) if self.auto_align and self.axial_profile=="dark_body" else None
+        if (rear_confirmed and axis is not None and abs(axis)<=self.axial_tolerance
+                and landmarks is not None):
+            self.rear_landmark_reference=landmarks[0]
+        if (self.allow_rear_tracking and self.rear_orientation_verified
+                and issue in (None,"rear_lights_unconfirmed") and landmarks is not None
+                and self.rear_landmark_reference is not None
+                and axis is None):
+            pose,roof_axis,roof=landmarks
+            old=self.rear_landmark_reference
+            if (abs(pose[0]-old[0])<=.035 and abs(pose[1]-old[1])<=.12
+                    and .70<=pose[2]/old[2]<=1.4 and abs(roof_axis)<=self.axial_tolerance):
+                axis=roof_axis
+                bounds=(round((pose[0]-pose[2]/2-.04)*w),round(roof*h),
+                        round((pose[0]+pose[2]/2+.04)*w),round(min(.95,pose[1]+.10)*h))
+                observed_body=BodyBounds(bounds,complete_silhouette=False)
+                observed_body.view_roof=roof
+                axis_source="rear_landmarks"
         aspect = ((observed_body[2]-observed_body[0])/max(1,observed_body[3]-observed_body[1])
                   if observed_body is not None and getattr(observed_body,"complete_silhouette",True) else None)
         front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
@@ -392,6 +416,7 @@ class Perception:
                                            "camera_pitch_low", "rear_axis_left", "rear_axis_right")
         if positive_rejection:
             self.rear_orientation_verified = self.rear_axis_locked = False
+            self.rear_landmark_reference = None
         if rear_confirmed and centered and not positive_rejection:
             self.rear_orientation_verified = True
         if centered and self.rear_orientation_verified:
@@ -437,6 +462,11 @@ class Perception:
                 ms = 1000*(perf_counter()-start)
         scene = Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
                       motion, issue, ego_box, ego_mask=self.ego_mask, rear_grass=tuple(ground))
+        if observed_body is not None and not getattr(observed_body,"complete_silhouette",True):
+            scene.view_roof = getattr(observed_body,"view_roof",observed_body[1]/h-.03)
+        roof_measurement=delivery_roof(frame) if self.auto_align else None
+        if roof_measurement is not None and self.rear_orientation_verified and not issue:
+            scene.view_roof=roof_measurement[1]
         # A segmentation island must not replace the established lane for one
         # frame. Reuse its target only if this CURRENT road mask confirms every
         # row of the perspective tube, in the same active camera epoch.
@@ -453,6 +483,7 @@ class Perception:
             self.previous_lane = scene.lane
             self.previous_lane_stamp = now
         scene.observed_body = observed_body
+        scene.camera_axis_source = axis_source
         scene.camera_raw_issue = raw_issue
         scene.camera_axis_error = axis
         scene.refined_road_ratio = refined_ratio
@@ -472,6 +503,8 @@ class Perception:
                              for d in (-1, 1))
             if front.size and front.mean() < .30 and not model_path:
                 scene.access_ego_mask = observed_access_body(frame, self.ego_mask)
+                if scene.view_roof is not None and .38<=scene.view_roof<=.52:
+                    scene.access_ego_mask=(self.ego_mask[0],scene.view_roof,self.ego_mask[2],self.ego_mask[3])
                 scene.access_road = appearance_supported_pavement(frame, road, scene.access_ego_mask)
         return scene
 

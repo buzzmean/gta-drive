@@ -122,8 +122,11 @@ class TaxiPlanner:
     def road_steering(self, scene, gps, branch):
         lane = scene.lane
         offset = lane.lane_offset
+        centered = not branch and abs(offset) < STEER_DEAD_ZONE
+        if centered and all(forward_candidate(scene,d).state == Corridor.CONFIRMED for d in (-1,1)):
+            return 0.
         correction = self.d["offset_weight"]*offset
-        heading = self.d["heading_weight"]*lane.lane_heading
+        heading = 0. if centered else self.d["heading_weight"]*lane.lane_heading
         if abs(offset) > .15 or offset*gps < 0 or (not branch and offset*heading < 0):
             return correction + (heading if heading*offset > 0 else 0.)
 
@@ -510,6 +513,10 @@ class TaxiPlanner:
             if any(c.direction == direction and c.reason == "appearance_supported_side_tube" for c in access):
                 target = min(target, 8.)
             steer = direction*.45
+            if (self.had_forward_motion and not fork and abs(desired) < .35
+                    and now >= self.junction_until):
+                steer = direction*.18
+                self.diagnostics["gentle_access_steer"] = True
             target = min(target, self.d["parking_access_speed"])
         if not nav.has_route_line:
             target = min(target, self.d["yard_speed"])
@@ -526,6 +533,12 @@ class TaxiPlanner:
             reason = "appearance_supported_access"
         if scene.rear_view_tracked:
             target = min(target, 10.)
+        if (following and lane and abs(lane.lane_offset) < STEER_DEAD_ZONE
+                and abs(lane.lane_heading) > .6):
+            # A centered offset plus a very oblique heading is weak geometry,
+            # not evidence for accelerating immediately to cruise.
+            target = min(target,self.d["yard_speed"])
+            self.diagnostics["heading_uncertain"] = True
         if now < self.junction_until:
             target = min(target,self.d["junction_speed"])
         if can_reverse and speed <= 2 and target >= 10:

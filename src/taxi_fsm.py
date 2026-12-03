@@ -464,6 +464,12 @@ class TaxiFSM:
                     return camera_intent
             return self.refuel(hud, stopped, now, on_road)
         if self.state == State.TAKE_ORDER:
+            if (event is not None and event.stage == "resumed_recipient"
+                    and event.order_id == self.order_id+1 and self.phase in ("confirm", "retry")
+                    and self.since <= event.observed <= now and now-event.observed <= 1.
+                    and not hud.dialog_open):
+                self.order_id += 1
+                return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
             appeared = nav.has_route_line and not self.order_line_seen
             if not hud.dialog_open:
                 self.order_line_seen = nav.has_route_line
@@ -506,6 +512,10 @@ class TaxiFSM:
             if self.phase == "confirm" and age >= self.t["order_retry"]:
                 return self.phase_to("retry", now, "close_menu" if hud.dialog_open else None)
             return Intent()
+        # A scoped server receipt is independent of the motion/arrival timer.
+        if (confirmed and event.stage in ("picked_up", "resumed_recipient")
+                and self.state in (State.PICKUP, State.DRIVE_TO_PICKUP)):
+            return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
         if self.on_delivery_leg or self.phase == "UTURN":
             camera_intent = self.camera_guard(camera_issue, now, lane_offset, near_axis)
             if camera_intent:
@@ -530,9 +540,6 @@ class TaxiFSM:
         destination = hud.destination
         expected_leg = "recipient" if self.state == State.DRIVE_TO_DROPOFF else "sender"
         metres = destination.metres if destination and destination.leg == expected_leg else None
-        # The sender receipt in the reference appears while still in motion.
-        if confirmed and event.stage == "picked_up" and self.state in (State.PICKUP, State.DRIVE_TO_PICKUP):
-            return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
         if confirmed and event.stage == "paid" and self.state == State.DRIVE_TO_DROPOFF:
             if self.paid_order != self.order_id:
                 self.paid_order = self.order_id

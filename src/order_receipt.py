@@ -114,6 +114,18 @@ class ChatReceipts:
             self.seen.add(token)
             if now-first > 1:
                 continue
+            # A fresh response to the delivery menu can restore an already
+            # loaded job. Historical pickup lines are deliberately ignored.
+            if stage == "resumed_recipient":
+                requesting = state == State.TAKE_ORDER and phase in ("confirm", "retry")
+                just_started = (state == State.DRIVE_TO_PICKUP and order == mission.order_id
+                                and first-self.job_start <= 3.)
+                if requesting or just_started:
+                    job = order+1 if requesting else order
+                    self.bound = (job, stamp, now)
+                    self.pickup_stamp = stamp
+                    self.event = OrderEvent(job, stage, now, stamp)
+                continue
             if (stage == "accepted" and state == State.TAKE_ORDER and phase in ("confirm", "retry")
                     and mission.order_id in (order, order+1)):
                 self.bound = (order+1, stamp, now)

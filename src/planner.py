@@ -78,6 +78,7 @@ class TaxiPlanner:
     def reset(self):
         self.choice = self.pending = None
         self.confirmations = 0
+        self.access_frames = 0
         self.failed = set()
         self.stall_since = self.progress_since = None
         self.pulses = 0
@@ -164,10 +165,15 @@ class TaxiPlanner:
         if self.last_decision is not None and not 0 < now-self.last_decision <= .6:
             self.demand_since = None
             self.pending, self.confirmations = None, 0
+            self.access_frames = 0
         self.last_decision = now
         candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
                       for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
+        appearance_access = candidates[0].reason == "appearance_supported_asphalt"
+        self.access_frames = self.access_frames+1 if appearance_access else 0
+        if appearance_access:
+            available.intersection_update({0})
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
                                 failed=sorted(self.failed), reason="pending")
         def stop(reason, state=Corridor.UNKNOWN):
@@ -191,6 +197,8 @@ class TaxiPlanner:
             return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
         if red:
             return stop("red_light", Corridor.BLOCKED)
+        if appearance_access and self.access_frames < 3:
+            return stop("confirming_exit")
         nav = hud.nav
         desired = 0.
         turning = intent.motion == "uturn"
@@ -346,7 +354,7 @@ class TaxiPlanner:
             self.choice = 0
         if fork and route_side in available and (self.choice == 0 or self.choice not in available):
             available.intersection_update({route_side})
-        if not self.strict_corridor and 0 in available and not fork and following:
+        if not self.strict_corridor and not appearance_access and 0 in available and not fork and following:
             self.choice = 0
         if self.choice not in available:
             aim = offset if following and not fork else desired
@@ -418,6 +426,10 @@ class TaxiPlanner:
             target = min(target, 20.)
             if direction == 0 and lane and abs(offset) <= .25:
                 steer = self.d["offset_weight"]*offset
+        if appearance_access:
+            target = min(target, 10.)
+            steer = 0.  # Only the straight strip has been verified.
+            reason = "appearance_supported_access"
         if can_reverse and speed <= 2 and target >= 10:
             if self.demand_since is None:
                 self.demand_since = now

@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from .corridor import hood_view_issue, third_person_issue
+from .corridor import hood_view_issue, third_person_issue, appearance_supported_pavement
 from .config import DEFAULT_EGO_MASK
 
 
@@ -232,6 +232,7 @@ class Scene:
     camera_mode: str = "third_person"
     ego_mask: tuple = DEFAULT_EGO_MASK
     rear_grass: tuple[bool, bool] = (False, False)
+    access_road: np.ndarray | None = None
 
     @property
     def camera_misaligned(self):
@@ -301,10 +302,16 @@ class Perception:
             hsv = cv2.cvtColor(cv2.resize(patch, (32, 16)), cv2.COLOR_BGR2HSV)
             grass = cv2.inRange(hsv, (25, 45, 28), (85, 255, 220))
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
+        issue = third_person_issue(road, ego_box, self.ego_mask, frame,
+                                   self.require_taillights) if self.auto_align else None
+        access = None
+        if self.auto_align and self.require_taillights and issue is None:
+            front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
+            if front.size and front.mean() < .30:
+                access = appearance_supported_pavement(frame, road, self.ego_mask)
         return Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
-                     motion, third_person_issue(road, ego_box, self.ego_mask, frame,
-                                               self.require_taillights) if self.auto_align else None, ego_box,
-                     ego_mask=self.ego_mask, rear_grass=tuple(ground))
+                     motion, issue, ego_box, ego_mask=self.ego_mask,
+                     rear_grass=tuple(ground), access_road=access)
 
 
 def overlay(frame, scene, status=""):

@@ -33,7 +33,7 @@ class DeliveryHUD:
         hsv = cv2.cvtColor(chat, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, (29, 100, 65), (55, 255, 255))
         result = {}
-        for stage, dy in (("accepted", 1), ("picked_up", 9), ("paid", 0)):
+        for stage, dy in (("accepted", 1), ("picked_up", 9), ("paid", 0), ("resumed_recipient", 0)):
             template = self.templates[stage]
             scores = cv2.matchTemplate(mask[:, 88:499], template, cv2.TM_CCOEFF_NORMED)
             _, score, _, (_, y) = cv2.minMaxLoc(scores)

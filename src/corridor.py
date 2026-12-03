@@ -59,7 +59,7 @@ def paired_tail_lights(frame, box):
     lenses = [(x+w/2, y+h/2, area) for x, y, w, h, area in stats
               if 16 <= area <= 1600 and w >= 10 and w >= h and w <= 90]
     return any(lx < 134 and rx > 128 and 78 <= rx-lx <= 224
-               and abs((lx+rx)/2-128) < 48 and abs(ly-ry) <= 18
+               and abs((lx+rx)/2-128) < 48 and abs(ly-ry) <= 26
                and .33 < la/ra < 3
                for lx, ly, la in lenses for rx, ry, ra in lenses)
 
@@ -93,9 +93,10 @@ def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_tai
         # Without a YOLO box allow for third-person camera perspective either
         # side of the configured mask while still requiring both rear lenses.
         bodies = [box] if box else [
-            (int((.5-width/2)*w), int(mask[1]*h),
-             int((.5+width/2)*w), int(mask[3]*h))
-            for width in (mask[2]-mask[0]+.20, .36, .26, .18)]
+            (int((.5+shift-width/2)*w), int(mask[1]*h),
+             int((.5+shift+width/2)*w), int(mask[3]*h))
+            for width in (mask[2]-mask[0]+.20, .36, .26, .18)
+            for shift in (0., -.04, .04, .08)]
         if not any(paired_tail_lights(frame, body) for body in bodies):
             return "rear_lights_unconfirmed"
     if require_taillights and frame is not None:
@@ -236,6 +237,45 @@ def curved_pavement(scene, direction, reach=1.):
     return False
 
 
+def appearance_supported_pavement(frame, road, mask=DEFAULT_EGO_MASK):
+    """Extend neutral asphalt seeds by connected colour, only for slow access.
+
+    This is auxiliary image evidence, not a replacement semantic road mask.
+    Require substantial model seeds beside the car, reject grass/bright walls,
+    and keep only their connected component. Call only with verified rear view.
+    """
+    image = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
+    raw = cv2.resize(road, (480, 270), interpolation=cv2.INTER_NEAREST)
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    neutral = (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 45) & (hsv[:, :, 2] < 160)
+    domain = np.zeros(raw.shape, bool)
+    domain[round(.36*270):round(.87*270), round(.16*480):round(.83*480)] = True
+    left, top, right, bottom = mask
+    domain[round(top*270):round(bottom*270), round(left*480):round(right*480)] = False
+    seeds = (raw > 0) & neutral & domain
+    if seeds.sum() < .008*raw.size:
+        return None
+    colour = np.median(lab[seeds], axis=0)
+    similar = (np.abs(lab.astype(np.float32)-colour) < (18, 6, 6)).all(axis=2) & neutral
+    # HUD and the ego body cannot connect separated patches.
+    similar[:round(.24*270)] = False
+    similar[:, :round(.16*480)] = False
+    similar[:, round(.83*480):] = False
+    similar[round(bottom*270):] = False
+    similar[int(np.ceil(top*270)):round(bottom*270), round(left*480):round(right*480)] = False
+    count, labels, _, _ = cv2.connectedComponentsWithStats(similar.astype(np.uint8))
+    if count <= 1:
+        return None
+    votes = np.bincount(labels[seeds], minlength=count)
+    votes[0] = 0
+    chosen = int(votes.argmax())
+    if votes[chosen] < .006*raw.size:
+        return None
+    supported = labels == chosen
+    return cv2.resize(supported.astype(np.uint8), road.shape[::-1], interpolation=cv2.INTER_NEAREST)
+
+
 def forward_candidate(scene, direction, lookahead_m=35.):
     """Sample visible pavement above the configured body mask."""
     road = scene.drivable_area
@@ -251,6 +291,10 @@ def forward_candidate(scene, direction, lookahead_m=35.):
     visible = road[int((roof-.12)*h):int(roof*h), int(left*w):int(right*w)]
     if visible.size and visible.mean() >= .30:
         return Candidate(direction, Corridor.CONFIRMED, "visible_asphalt")
+    if direction == 0 and scene.access_road is not None:
+        strip = scene.access_road[int((roof-.12)*h):int(roof*h), int(.43*w):int(.57*w)]
+        if strip.size and np.all(strip.mean(axis=1) >= .85):
+            return Candidate(0, Corridor.CONFIRMED, "appearance_supported_asphalt")
     if direction == 0 and scene.lane and abs(scene.lane.lane_offset) <= .25:
         # The hood can hide the bottom of the rectangular search band. Check
         # overlapping slices of the lane still visible immediately above it.

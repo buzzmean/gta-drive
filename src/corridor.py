@@ -96,6 +96,13 @@ def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_tai
             for width in (mask[2]-mask[0]+.20, .36, .26, .18)]
         if not any(paired_tail_lights(frame, body) for body in bodies):
             return "rear_lights_unconfirmed"
+    if require_taillights and frame is not None:
+        # Rear orientation is now visually confirmed (including the wide-box
+        # symmetry check above). Missing pavement is a route/corridor problem,
+        # not a reason to orbit the camera away from the back of the vehicle.
+        # evaluate/forward_candidate still gate every motion on actual pavement.
+        return None
+    # Conservative fallback when no visual orientation evidence is supplied.
     far, near = third_person_rows(h, mask)
     front = road[far:near+1, int(.43*w):int(.57*w)]
     # Dark asphalt can split the centre stripe. Require a continuous parallel

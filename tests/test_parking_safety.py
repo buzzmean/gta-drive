@@ -21,6 +21,34 @@ def aligned_config():
     return cfg
 
 
+def test_0609_rear_camera_does_not_rotate_to_find_pavement():
+    import cv2
+    from src.ai_perception import Perception
+    from src.taxi_fsm import State, TaxiFSM
+    from src.corridor import Corridor, forward_candidate
+    root = Path(__file__).resolve().parents[1]
+    frame = cv2.imread(str(root / "tests/fixtures/camera_rear_parking_0609.jpg"))
+    ai = Perception(root / "models", cpu=True)
+    ai.auto_align = ai.require_taillights = True
+    scene = ai.analyze(frame)
+    assert scene.camera_issue is None
+    mission = TaxiFSM(load_config())
+    mission.camera_guard("oblique_ego_view", 0)
+    for t in (1., 1.1):
+        assert mission.update(HUD_ROUTE, 0, t, camera_issue=scene.camera_issue).action is None
+    assert mission.update(HUD_ROUTE, 0, 1.2, camera_issue=scene.camera_issue).action == "/cmenu"
+    assert mission.state == State.TAKE_ORDER
+    # A rear view permits menu calibration, not travel across unobserved ground.
+    no_road = replace(scene, drivable_area=scene.drivable_area*0,
+                      lane_lines=scene.lane_lines*0, lane=None)
+    assert forward_candidate(no_road, 0).state != Corridor.CONFIRMED
+    planner = TaxiPlanner(load_config())
+    motion = planner.decide(no_road, HUD_ROUTE, Intent("join_road"), 0, 2.)
+    assert motion.target == 0 and motion.reason != "camera_align"
+    sample = Sample(2., 0, 2., motion.target, motion.steer, None, motion.reason)
+    assert "w" not in drive_decision(sample, 2., 2.)[0]
+
+
 def test_small_rear_lenses_without_yolo_box_are_recognized():
     import cv2
     from src.ai_perception import Perception
@@ -516,8 +544,8 @@ def test_centered_calibration_waits_through_expired_interval():
     assert mission.state == State.TAKE_ORDER
 
 
-def test_wide_centered_rear_needs_lamps_symmetry_and_road():
-    from src.corridor import third_person_issue
+def test_wide_centered_rear_needs_lamps_symmetry_but_road_is_separate():
+    from src.corridor import third_person_issue, forward_candidate, Corridor
     h, w = 200, 320
     box = (88, 98, 232, 150)
     road = np.ones((h, w), np.uint8)
@@ -525,7 +553,9 @@ def test_wide_centered_rear_needs_lamps_symmetry_and_road():
     image[110:126, 116:204] = 100
     image[130:140, 101:124, 2] = image[130:140, 196:219, 2] = 160
     assert third_person_issue(road, box, frame=image) is None
-    assert third_person_issue(road*0, box, frame=image) == "forward_pavement_unconfirmed"
+    assert third_person_issue(road*0, box, frame=image) is None
+    scene = Scene(road*0, road*0, None, [], "CPU", 0)
+    assert forward_candidate(scene, 0).state == Corridor.UNKNOWN
     image[130:140, 196:219] = 0
     assert third_person_issue(road, box, frame=image) == "oblique_ego_view"
 

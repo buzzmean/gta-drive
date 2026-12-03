@@ -96,6 +96,8 @@ def main(argv=None):
         planner = TaxiPlanner(cfg)
         mission_time = 0.
         previous_time = previous_epoch = None
+        unknown_since = None
+        saved_unknown = False
     with ExitStack() as stack:
         capture = stack.enter_context(VideoFileCapture(args.video) if args.video else LiveScreenCapture(args.region))
         frame_id = 0
@@ -313,6 +315,21 @@ def main(argv=None):
                                destination=vars(instruments.destination) if instruments.destination else None)
                     control.pause(mission.pause_reason, previous_epoch)
                     continue
+                if motion.reason != "no_confirmed_exit" or before.order_id != mission.order_id:
+                    unknown_since, saved_unknown = None, False
+                elif unknown_since is None:
+                    unknown_since = captured
+                elif not saved_unknown and captured-unknown_since >= 2.:
+                    # Keep one full-resolution example, even if focus is lost
+                    # later. Never capture the newly focused application.
+                    if control.input_allowed(previous_epoch):
+                        diagnostic = args.tick_log.parent / "last-no-confirmed-exit.jpg"
+                        saved_unknown = cv2.imwrite(str(diagnostic), frame)
+                        if saved_unknown:
+                            trace.emit(Sample(captured, speed, speeds.last_valid, 0, 0, None, motion.reason,
+                                              frame_id=frame_id, model_time=model_time), "corridor_snapshot",
+                                       diagnostic_frame=str(diagnostic), order_id=mission.order_id,
+                                       phase=mission.phase, corridor=planner.diagnostics)
                 stage = {State.DRIVE_TO_PICKUP: 1, State.PICKUP: 2,
                          State.DRIVE_TO_DROPOFF: 3, State.COMPLETE: 4}.get(mission.state, 0)
                 following_route = mission.on_delivery_leg or (mission.state == State.REFUEL and mission.phase in ('navigate', 'queue'))

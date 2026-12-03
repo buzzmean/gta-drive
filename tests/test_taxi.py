@@ -718,6 +718,8 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     for previous, current in zip(samples, samples[1:]):
         assert drive_decision(previous, current.captured, 0)[1] != "frame_timeout"
     assert all(json.loads(row).get("reason") != "frame_timeout" for row in log.read_text().splitlines())
+    desired = [json.loads(row) for row in log.read_text().splitlines() if json.loads(row).get("event") == "desired"]
+    assert desired and all(row["raw_speed"] == 0 and row["vehicle_hud_visible"] for row in desired)
     last = driver.submit.call_args.args[0]
     assert last.taxi_state == "DRIVE_TO_PICKUP" and last.target > 0 and last.backend == "SendInput"
     assert last.reason == "join_road" and last.steering == last.lane == 0 and last.target <= 16
@@ -948,6 +950,20 @@ def test_game_ui_chat_and_speedometer_anchors():
     frame[256:299, 880:923] = cv2.cvtColor(template, cv2.COLOR_GRAY2BGR)
     assert chat_input_visible(frame)
     assert not vehicle_hud_visible(frame)
+
+
+def test_visible_engine_off_hud_reads_zero_and_vitals():
+    from pathlib import Path
+    from src.config import load_config, pixels
+    from src.hud_perception import HUDPerception, vehicle_hud_visible, VitalFilter
+    from src.speedometer import Speedometer
+    frame = cv2.imread(str(Path(__file__).parent / "fixtures/hud_engine_off_0648.png"))
+    cfg = load_config()
+    assert vehicle_hud_visible(frame)
+    assert Speedometer(pixels(cfg["speed_roi"], frame.shape)).read(frame) == 0
+    raw = HUDPerception(cfg).read(frame, [], vehicle_hud=False)
+    filtered = VitalFilter().update(raw, 0.)
+    assert .65 < filtered.health < .75 and .65 < filtered.fuel < .80
 
 
 def test_full_delivery_using_minimap_without_receipts(config):

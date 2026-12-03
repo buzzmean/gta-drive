@@ -241,7 +241,10 @@ class TaxiFSM:
             self.camera_phase = "FAILED"
             return self.pause("camera_misaligned")
         self.camera_attempts += 1
-        self.next_camera_attempt = now+self.camera["settle_seconds"]
+        # A bad view needs only a short search pause. Candidate confirmation
+        # and observation gaps retain the longer settling delay above.
+        pause = self.camera["settle_seconds"] if self.camera["mode"] == "hood" else self.camera["search_pause_seconds"]
+        self.next_camera_attempt = now+pause
         if self.camera["mode"] == "hood":
             self.cycle_view_now = True
             self.view_ready_at = self.next_camera_attempt

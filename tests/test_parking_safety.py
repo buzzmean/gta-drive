@@ -333,7 +333,7 @@ def test_bad_camera_preempts_drive_and_resumes_after_settling(box, issue):
     assert intent.action == "camera_coarse" and f.camera_phase == "CAMERA_ALIGN"
     motion = p.decide(scene, HUD_ROUTE, intent, 0, 0)
     assert motion.target == 0 and p.diagnostics["state"] == "UNKNOWN"
-    assert f.update(HUD_ROUTE, 0, .1, camera_issue=issue).action is None
+    assert f.update(HUD_ROUTE, 0, .05, camera_issue=issue).action is None
     scene.camera_issue = third_person_issue(scene.drivable_area, (62, 58, 135, 95))
     assert not scene.camera_misaligned
     for t in (.52, .6):
@@ -367,6 +367,22 @@ def test_alignment_waits_for_three_fresh_views_across_pulse_deadline():
         assert mission.camera_guard(None, t) == Intent("camera_align")
         assert mission.camera_attempts == 1
     assert mission.camera_guard(None, 20.85) is None
+
+
+def test_fast_search_keeps_three_frame_confirmation_and_gap_safety():
+    from src.taxi_fsm import TaxiFSM
+    mission = TaxiFSM(aligned_config())
+    assert mission.camera_guard("oblique_ego_view", 0).action == "camera_coarse"
+    assert mission.camera_guard("oblique_ego_view", .09).action is None
+    assert mission.camera_guard("oblique_ego_view", .11).action == "camera_coarse"
+    for t in (.22, .34):  # Search timer has elapsed; a candidate must stop rotation.
+        assert mission.camera_guard(None, t, -.02) == Intent("camera_align")
+        assert mission.camera_attempts == 2
+    assert mission.camera_guard(None, .46, -.02) is None
+    mission.camera_guard("oblique_ego_view", 1.)
+    mission.camera_observation_gap(2.)
+    assert mission.camera_guard("oblique_ego_view", 2.2).action is None
+    assert mission.camera_attempts == 1
 
 
 def test_centered_roof_with_open_pavement():

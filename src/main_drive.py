@@ -138,8 +138,9 @@ def main(argv=None):
                     continue
                 previous_view = view
             hud.roi = args.speed_roi or pixels(cfg["speed_roi"], frame.shape)
-            reading = hud.read(frame)
-            if taxi and not vehicle_hud_visible(frame):
+            raw_speed = reading = hud.read(frame)
+            hud_anchor = vehicle_hud_visible(frame) if taxi else None
+            if taxi and not hud_anchor:
                 reading = None
             speed = speeds.update(reading, captured)
             if speeds.last_valid != captured:
@@ -268,6 +269,7 @@ def main(argv=None):
                     sample = Sample(captured, speed, speeds.last_valid, 0, 0, None, "frame_timeout",
                                     frame_id=frame_id, model_time=model_time)
                     trace.emit(sample, "desired", reason="frame_timeout", target=0, steer=0,
+                               raw_speed=raw_speed, vehicle_hud_visible=hud_anchor,
                                state=mission.state.value, phase=mission.phase, control_ready=False, ready_frames=0,
                                hp=instruments.health, fuel=instruments.fuel, raw_hp=raw_hud.health, raw_fuel=raw_hud.fuel,
                                ego_mask_xyxy=ai.ego_mask, calibrate_blockers=["frame_timeout"],
@@ -359,6 +361,7 @@ def main(argv=None):
                                       frame_id=frame_id, model_time=model_time)
                 trace.emit(sample, "desired", speed=speed, speed_source="rapidocr" if reading is not None else
                            ("held" if speed is not None else "unknown"), estimated=reading is None,
+                           raw_speed=raw_speed, vehicle_hud_visible=hud_anchor,
                            nav=vars(instruments.nav), corridor=planner.diagnostics, state=mission.state.value,
                            phase=mission.phase, target=motion.target, steer=motion.steer, reason=motion.reason,
                            camera_mode=ai.camera_mode, control_ready=mission.control_ready,

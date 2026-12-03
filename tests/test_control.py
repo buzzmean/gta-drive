@@ -62,10 +62,28 @@ def test_camera_worker_stops_microsteps_on_fresh_visual_confirmation(monkeypatch
         resume.set()
         assert worker.pending.result(timeout=1) is True
         assert worker.poll() is True
-        assert len(sent) == 1 and 0 < sent[0] <= 30
+        assert len(sent) == 1 and 0 < sent[0] <= 12
     finally:
         resume.set()
         worker.close()
+
+
+@pytest.mark.parametrize("dx", [480, 135, -120])
+def test_smooth_camera_preserves_displacement_and_checks_each_small_step(dx):
+    from src.config import load_config
+    from src.game_input import GameActions
+    cfg = load_config()
+    allowed = Mock(return_value=True)
+    actions = GameActions(allowed, cfg)
+    packets, delays = [], []
+    actions._send = lambda event: packets.append((event.value.mi.dx, event.value.mi.dwFlags))
+    actions._hold = delays.append
+    actions.turn_camera(dx)
+    assert sum(step for step, _ in packets) == dx
+    assert all(0 < abs(step) <= 12 and flags == 1 for step, flags in packets)
+    assert delays == [.008] * len(packets)
+    assert allowed.call_count == len(packets)
+    assert sum(delays) <= .33
 
 
 def test_ocr_grace_uses_last_good_frame():

@@ -167,7 +167,8 @@ class GameActions:
 
     def turn_camera(self, dx):
         from pynput._util.win32 import INPUT
-        steps = max(1, (abs(dx)+29)//30)
+        step = self.cfg["camera"]["mouse_step_units"]
+        steps = max(1, (abs(dx)+step-1)//step)
         for i in range(steps):
             self._check()
             move = INPUT(type=INPUT.MOUSE)

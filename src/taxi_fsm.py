@@ -325,7 +325,7 @@ class TaxiFSM:
             return Intent("camera_misaligned")
         if now < self.view_ready_at:
             return Intent("camera_align")
-        if self.camera_pitch_attempts and issue not in (None,"camera_pitch_low"):
+        if self.camera_pitch_active and issue not in (None,"camera_pitch_low"):
             # A pitch correction must never turn into a blind horizontal orbit.
             if self.camera_pitch_missing_since is None:
                 self.camera_pitch_missing_since = now

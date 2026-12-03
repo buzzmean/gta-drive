@@ -603,7 +603,7 @@ def test_front_view_in_0317_recording_cannot_take_order():
     if not path.exists():
         pytest.skip("Optional December 3 front-view recording unavailable")
     rows = list(replay(path, [6.75, 6.80, 6.85, 7.0], config=aligned_config()))
-    assert all(r["camera_issue"] == "rear_lights_unconfirmed" and r["ready_frames"] == 0
+    assert all(r["camera_issue"] == "front_ego_view" and r["ready_frames"] == 0
                and r["state"] == "CALIBRATE" and r["action"] != "/cmenu" for r in rows)
 
 def test_stationary_start_0324_reads_all_gauges_and_calibrates():

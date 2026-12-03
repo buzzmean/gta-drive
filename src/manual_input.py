@@ -123,3 +123,15 @@ class ManualInputMonitor:
             if listener.ident is not None:
                 listener.join()
         self.poll(force=True)
+
+
+def handle_manual_override(control, worker, row):
+    """Physical intervention revokes the active camera/input epoch."""
+    physical = row.get("source") == "physical"
+    mouse = row.get("device") == "mouse"
+    key = (row.get("device") == "keyboard" and row.get("action") == "down"
+           and row.get("key") not in ("pause", "f9", "f10", "alt"))
+    if physical and (mouse or key) and control.active:
+        if worker is not None:
+            worker.cancelled.set()
+        control.pause("manual_override", control.epoch)

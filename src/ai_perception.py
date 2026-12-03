@@ -12,7 +12,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .corridor import (hood_view_issue, third_person_issue, rear_body_profile, appearance_supported_pavement,
-                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity)
+                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity, orange_front_hood)
 from .config import DEFAULT_EGO_MASK
 from .road_surface import surface_tensor, surface_mask, refine_road
 
@@ -264,6 +264,7 @@ class Scene:
     refined_road_ratio: float = 0.
     rear_lamps_confirmed: bool = False
     camera_body_aspect: float | None = None
+    rear_orientation_held: bool = False
 
     @property
     def camera_misaligned(self):
@@ -301,6 +302,7 @@ class Perception:
             self.warm_up()
         self.previous_view = None
         self.rear_view = RearViewContinuity()
+        self.rear_orientation_verified = False
         self.fov = fov
 
     def warm_up(self):
@@ -354,6 +356,10 @@ class Perception:
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
                                    self.require_taillights, warm=self.allow_rear_tracking) if self.auto_align else None
+        # Positive front evidence vetoes orientation memory for this vehicle profile.
+        if (self.auto_align and self.axial_profile == "dark_body"
+                and issue in (None, "rear_lights_unconfirmed") and orange_front_hood(frame)):
+            issue = "front_ego_view"
         rear_confirmed = bool(self.auto_align and self.require_taillights and issue is None)
         axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
         aspect = ((observed_body[2]-observed_body[0])/max(1,observed_body[3]-observed_body[1])
@@ -369,7 +375,23 @@ class Perception:
             elif low_pitch:
                 issue = "camera_pitch_low"
         raw_issue = issue
-        if self.auto_align and self.require_taillights:
+        if not self.allow_rear_tracking:
+            self.rear_orientation_verified = False
+        centered = axis is not None and abs(axis) <= self.axial_tolerance
+        positive_rejection = issue not in (None, "rear_lights_unconfirmed", "rear_axis_unconfirmed", "camera_pitch_low")
+        if positive_rejection or (axis is not None and not centered):
+            self.rear_orientation_verified = False
+        if rear_confirmed and centered and not positive_rejection:
+            self.rear_orientation_verified = True
+        held = bool(self.allow_rear_tracking and self.rear_orientation_verified and centered
+                    and issue == "rear_lights_unconfirmed")
+        # Missing lamp colour is not a camera rotation. A held orientation still
+        # requires a measured body and all normal road / obstacle checks below.
+        if held:
+            issue = "camera_pitch_low" if low_pitch else None
+            self.rear_view.tracked = False
+            self.rear_view.inliers = 0
+        if self.auto_align and self.require_taillights and not held:
             issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking,
                                           rear_confirmed=rear_confirmed)
         if issue is None and self.axial_profile == "dark_body":
@@ -400,6 +422,7 @@ class Perception:
         scene.refined_road_ratio = refined_ratio
         scene.rear_lamps_confirmed = rear_confirmed
         scene.camera_body_aspect = aspect
+        scene.rear_orientation_held = held
         if self.auto_align and self.require_taillights:
             scene.rear_view_tracked = self.rear_view.tracked
             scene.rear_tracking_inliers = self.rear_view.inliers

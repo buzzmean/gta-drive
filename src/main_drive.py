@@ -145,8 +145,10 @@ def main(argv=None):
                 window=GameWindow(cfg['supervision']['game_executables']),
                 progress=ProgressWatchdog(cfg['supervision']) if taxi else None))
             control.trace = trace
-            from .manual_input import ManualInputMonitor
+            from .manual_input import ManualInputMonitor, handle_manual_override
+            worker = None
             def report_manual(row):
+                handle_manual_override(control, worker, row)
                 trace.record("manual_input", frame_id=frame_id, **row)
                 detail = row.get("key", "mouse")
                 print(f"MANUAL {detail} {row['action']} count={row.get('count', 1)}", flush=True)
@@ -190,7 +192,8 @@ def main(argv=None):
                 control.submit(Sample(captured, speed, speeds.last_valid, 0, 0, None, "emergency"))
                 continue
             ai.allow_rear_tracking = bool(taxi and control is not None and control.active
-                                          and control.epoch == previous_epoch and mission.control_ready)
+                                          and control.epoch == previous_epoch
+                                          and (mission.control_ready or mission.camera_pitch_active))
             scene = ai.analyze(frame)
             if taxi and control is not None and control.active:
                 camera_history.append((frame.copy(),dict(frame_id=frame_id,captured_s=captured,
@@ -198,6 +201,7 @@ def main(argv=None):
                     camera_axis_error=scene.camera_axis_error,rear_lamps_confirmed=scene.rear_lamps_confirmed,
                     camera_body_aspect=scene.camera_body_aspect,
                     rear_view_tracked=scene.rear_view_tracked,rear_tracking_inliers=scene.rear_tracking_inliers,
+                    rear_orientation_held=scene.rear_orientation_held,
                     tracking_enabled=ai.allow_rear_tracking,speed=reading)))
             else:
                 camera_history.clear()
@@ -464,6 +468,7 @@ def main(argv=None):
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
                            camera_raw_issue=scene.camera_raw_issue, rear_view_tracked=scene.rear_view_tracked,
                            rear_tracking_inliers=scene.rear_tracking_inliers,
+                           rear_orientation_held=scene.rear_orientation_held,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,
                            action=motion.action or intent.action, previous_state=before.state.value,

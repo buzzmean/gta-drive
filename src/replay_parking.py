@@ -57,7 +57,7 @@ def replay(path, times=None, *, config=None):
             meter.roi = pixels(cfg["speed_roi"], frame.shape)
             reading = meter.read(frame)
             speed = speeds.update(reading if vehicle_hud_visible(frame) else None, t)
-            ai.allow_rear_tracking = mission.control_ready
+            ai.allow_rear_tracking = mission.control_ready or mission.camera_pitch_active
             ai.rear_view.clock = lambda: t
             scene = ai.analyze(frame)
             model_time = monotonic()

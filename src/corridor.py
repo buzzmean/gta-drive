@@ -617,3 +617,16 @@ def _fixed_parking_side_candidate(scene, direction):
             if obj.name != "traffic light" and top <= y <= top+height and x < hi and x+width > lo:
                 return Candidate(direction, Corridor.BLOCKED, obj.name)
     return Candidate(direction, Corridor.CONFIRMED, "connected_parking_apron")
+
+
+def orange_front_hood(frame):
+    """Positive front veto for the current dark-body/orange-hood vehicle profile.
+
+    This is not a general rear classifier: absence of orange proves nothing.
+    """
+    h, w = frame.shape[:2]
+    patch = frame[int(.56*h):int(.76*h), int(.42*w):int(.58*w)]
+    if not patch.size:
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    return bool((cv2.inRange(hsv, (10,100,70), (40,255,255)) > 0).mean() > .20)

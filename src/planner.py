@@ -241,7 +241,7 @@ class TaxiPlanner:
         asphalt_side = int(np.sign(offset))
         asymmetric_access = (abs(offset) > self.d["edge_return_offset"]
                              and asphalt_side in available and -asphalt_side not in available)
-        parking_access = (mode == "join_road" and not self.strict_corridor
+        parking_access = (mode in ("join_road", "drive") and not self.strict_corridor
                           and (asymmetric_access or (0 not in available
                                and (abs(offset) > self.d["edge_return_offset"]
                                     or not any(curved_pavement(scene, side) for side in available)))))
@@ -427,7 +427,7 @@ class TaxiPlanner:
             steer *= min(1., (self.d["edge_return_offset"]-abs(offset))/.05)
         if parking_access:
             if any(c.direction == direction and c.reason == "appearance_supported_side_tube" for c in access):
-                target = min(target, 10.)
+                target = min(target, 8.)
             steer = direction*.45
             target = min(target, self.d["parking_access_speed"])
         if not nav.has_route_line:

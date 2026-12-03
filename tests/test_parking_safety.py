@@ -128,13 +128,13 @@ def test_receipts_are_scoped_fresh_and_cannot_restart_a_stopped_job():
     f = TaxiFSM(load_config())
     f.order_id = 2
     f.enter(State.DRIVE_TO_DROPOFF, 8, "deliver")
-    delayed = OrderEvent(2, "delivered", 7.)
-    previous_order = OrderEvent(1, "delivered", 10.)
+    delayed = OrderEvent(2, "paid", 7.)
+    previous_order = OrderEvent(1, "paid", 10.)
     wrong_stage = OrderEvent(2, "picked_up", 10.)
     for event in (delayed, previous_order, wrong_stage, None):
         assert f.update(HUD_ROUTE, 0, 10., event=event) == Intent()
         assert f.phase == "deliver"
-    receipt = OrderEvent(2, "delivered", 10.)
+    receipt = OrderEvent(2, "paid", 10.)
     f.update(HUD_ROUTE, 0, 10., event=receipt)
     assert f.state == State.COMPLETE
     f.enter(State.DRIVE_TO_DROPOFF, 11., "deliver")
@@ -142,7 +142,7 @@ def test_receipts_are_scoped_fresh_and_cannot_restart_a_stopped_job():
     f.update(HUD_ROUTE, 0, 11., event=receipt)
     assert f.phase == "deliver"
     f.update(HUD_ROUTE, 0, 12., stop=True)
-    assert f.update(HUD_ROUTE, 0, 12., event=OrderEvent(3, "delivered", 12.)) == Intent()
+    assert f.update(HUD_ROUTE, 0, 12., event=OrderEvent(3, "paid", 12.)) == Intent()
     assert f.phase == "deliver"
 
 
@@ -175,7 +175,7 @@ def test_screen_receipt_requires_verified_id_and_rejects_repeated_text():
     from src.taxi_fsm import State, TaxiFSM
     ocr = Mock()
     profile = {"roi_xywh": [0, 0, 1, 1],
-               **{stage: stage+r" (?P<id>[0-9]+)" for stage in ("accepted", "picked_up", "delivered")}}
+               **{stage: stage+r" (?P<id>[0-9]+)" for stage in ("accepted", "picked_up", "paid")}}
     reader = ScreenReceipts(profile, ocr)
     mission = TaxiFSM(load_config())
     frame = np.zeros((20, 20, 3), np.uint8)

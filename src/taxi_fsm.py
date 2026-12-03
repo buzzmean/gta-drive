@@ -52,11 +52,9 @@ class TaxiFSM:
         self.missing_since = None
         self.old_route = None
         self.route_was_clear = False
-        self.was_near = False
         self.moving_seconds = 0.
         self.last_moving = None
         self.arrival_armed = False
-        self.pickup_attempt_at = None
         self.behind_since = None
         self.turn_direction = 0
         self.uturn_after = 0.
@@ -68,7 +66,7 @@ class TaxiFSM:
         self.vital_stamp = None
         self.vital_counts = {}
         self.damage_baseline = None
-        self.delivery_clear_frames = 0
+        self.paid_orders = 0
         self.refuel_enabled = config["refuel"]["enabled"]
         self.fuel_due = False
         self.pause_reason = None
@@ -252,10 +250,7 @@ class TaxiFSM:
         if state in (State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF):
             self.moving_seconds = 0.
             self.arrival_armed = False
-        if state == State.TAKE_ORDER:
-            self.pickup_attempt_at = None
         self.missing_since = None
-        self.was_near = False
         return self.phase_to(phase, now)
 
     @property
@@ -401,7 +396,6 @@ class TaxiFSM:
             if not nav.has_route_line or nav.arrived_at_checkpoint or (visible and abs(nav.gps_angle) < .45):
                 self.phase_to("open", now)
                 self.uturn_after = now + 10.
-                self.was_near = False
                 if self.camera["auto_align"] and not nav.arrived_at_checkpoint:
                     self.camera_phase = "CAMERA_ALIGN"
                     self.camera_good_frames = 1
@@ -412,42 +406,25 @@ class TaxiFSM:
             self.observe_motion(speed, now)
             if not self.arrival_armed:
                 return self.drive_intent(nav, on_road, now, speed)
-        if self.state == State.DRIVE_TO_PICKUP:
-            self.was_near = nav.near_checkpoint
-            if nav.arrived_at_checkpoint or (access_blocked and nav.near_checkpoint):
-                self.remember_route(nav)
-                return self.enter(State.PICKUP, now, "stop")
-            return self.drive_intent(nav, on_road, now, speed)
-        if self.state == State.PICKUP:
-            # A marker leaving the minimap or an interaction timeout is not
-            # proof of loading the delivery. Await a scoped stage receipt.
-            route_changed = self.new_route_visible(nav)
-            if ((confirmed and event.stage == "picked_up") or (self.phase in ("wait", "verify")
-                    and stopped and nav.has_route_line and not nav.arrived_at_checkpoint and route_changed)):
-                return self.enter(State.DRIVE_TO_DROPOFF, now, 'JOIN_ROAD')
-            if self.phase == "stop" and stopped:
-                return self.phase_to("wait", now)
-            if self.phase == "wait":
-                if self.pickup_attempt_at is None and stopped and age >= self.t["pickup_wait"]:
-                    self.pickup_attempt_at = now
-                    return self.phase_to("outside", now, "exit_enter")
-            if self.phase == "outside" and age >= self.t["vehicle_action"]:
-                return self.phase_to("unlock", now, "unlock")
-            if self.phase == "unlock" and age >= self.t["menu_delay"]:
-                return self.phase_to("reenter", now, "exit_enter")
-            if self.phase == "reenter" and age >= self.t["vehicle_action"]:
-                return self.phase_to("verify", now, "engine")
-            return Intent()
-        if self.on_delivery_leg:
-            if nav.arrived_at_checkpoint or (self.was_near and not visible and not nav.has_route_line):
-                self.delivery_clear_frames = 0
-                return self.phase_to("deliver", now)
-            self.was_near = nav.near_checkpoint
-        if self.phase == "deliver":
-            self.delivery_clear_frames = self.delivery_clear_frames+1 if stopped and not visible and not nav.has_route_line else 0
-            if stopped and ((confirmed and event.stage == "delivered") or self.delivery_clear_frames >= 3):
+        if self.on_delivery_leg and nav.arrived_at_checkpoint:
+            # A central marker warrants slowing down. Only a fresh stopped
+            # reading can start the bounded wait for server confirmation.
+            if not stopped:
+                return Intent()
+            if self.state == State.DRIVE_TO_PICKUP:
+                return self.enter(State.PICKUP, now, "wait")
+            return self.phase_to("deliver", now)
+        if self.state == State.PICKUP or self.phase == "deliver":
+            pickup = self.state == State.PICKUP
+            expected = "picked_up" if pickup else "paid"
+            if confirmed and stopped and event.stage == expected:
+                if pickup:
+                    return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
+                self.paid_orders += 1
                 self.control_ready = False
                 return self.enter(State.COMPLETE, now)
+            if age >= self.t["order_evidence_timeout"]:
+                return self.pause(expected + "_unconfirmed")
             return Intent()
         return self.drive_intent(nav, on_road, now, speed)
 

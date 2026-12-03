@@ -25,7 +25,7 @@ def replay(path, times=None, *, config=None):
     ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()
     meter.warm_up()
-    receipts = ScreenReceipts(cfg["order_receipts"], meter.ocr) if cfg.get("order_receipts") else None
+    receipts = ScreenReceipts(cfg["order_receipts"], meter.ocr) if cfg.get("order_receipts", {}).get("verified") else None
     speeds, planner, mission = SpeedHistory(), TaxiPlanner(cfg), TaxiFSM(cfg)
     vitals = VitalFilter()
     eligibility = TaxiPlanner(cfg)

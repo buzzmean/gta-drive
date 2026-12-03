@@ -9,6 +9,7 @@
   "telemetry": {"max_bytes": 31457280, "backups": 4},
   "preflight": {"frames": 3, "max_gap": 0.6, "min_hp": 0.30, "min_fuel": 0.15},
   "order_receipts": {
+    "verified": false,
     "roi_xywh": [0.005, 0.115, 0.48, 0.035],
     "accepted": "(?i)заказ №(?P<id>[0-9]+) принят",
     "picked_up": "(?i)груз по заказу №(?P<id>[0-9]+) получен",
@@ -95,6 +96,7 @@
     "route_changed_tiles": 4
   },
   "timing": {
+    "order_evidence_timeout": 20.0,
     "menu_delay": 0.65,
     "menu_step_delay": 0.4,
     "empty_order_retry": 2.0,

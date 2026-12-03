@@ -88,7 +88,7 @@ def main(argv=None):
         vitals = VitalFilter()
         vitals_epoch = None
         mission = TaxiFSM(cfg)
-        receipts = ScreenReceipts(cfg["order_receipts"], hud.ocr) if cfg.get("order_receipts") else None
+        receipts = ScreenReceipts(cfg["order_receipts"], hud.ocr) if cfg.get("order_receipts", {}).get("verified") else None
         planner = TaxiPlanner(cfg)
         mission_time = 0.
         previous_time = previous_epoch = None

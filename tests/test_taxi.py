@@ -32,8 +32,7 @@ def calibrated(config):
     return f
 
 
-@pytest.mark.parametrize("on_foot", [True, False])
-def test_complete_order(config, on_foot):
+def test_complete_order(config):
     f = calibrated(config)
     assert f.phase == "select_delivery"
     assert f.update(IDLE, 0, .39).action is None
@@ -44,13 +43,9 @@ def test_complete_order(config, on_foot):
     assert f.state == State.DRIVE_TO_PICKUP
     assert f.update(ROAD, 40, 4).motion == "join_road"
     assert f.update(ZONE, 12, 5).motion == "stop"
-    assert f.state == State.PICKUP
+    assert f.state == State.DRIVE_TO_PICKUP
     f.update(ZONE, 0, 6)
-    if on_foot:
-        assert f.update(ZONE, 0, 10).action == "exit_enter"
-        assert f.update(IDLE, None, 12).action == "unlock"
-        assert f.update(IDLE, None, 13).action == "exit_enter"
-        assert f.update(ROAD, 0, 15).action == "engine"
+    assert f.state == State.PICKUP
     f.update(ROAD, 0, 16, event=OrderEvent(f.order_id, "picked_up", 16))
     assert f.state == State.DRIVE_TO_DROPOFF
     assert f.update(ROAD, 20, 17).motion == "join_road"
@@ -58,7 +53,7 @@ def test_complete_order(config, on_foot):
     f.update(ZONE, 0, 19)
     f.update(IDLE, 0, 20)
     assert f.state == State.DRIVE_TO_DROPOFF
-    f.update(IDLE, 0, 22, event=OrderEvent(f.order_id, "delivered", 22))
+    f.update(IDLE, 0, 22, event=OrderEvent(f.order_id, "paid", 22))
     assert f.state == State.COMPLETE
     for t in (23, 23.1):
         assert f.update(IDLE, 0, t).action is None
@@ -113,11 +108,10 @@ def test_pickup_fallback_runs_once_and_times_out(config):
     f.update(ZONE, 10, 1)
     f.update(ZONE, 0, 2)
     actions = [f.update(ZONE, 0, t).action for t in (5, 6.5, 7.5, 9, 10.99)]
-    assert actions == ["exit_enter", "unlock", "exit_enter", "engine", None]
+    assert actions == [None] * 5
     assert f.state == State.PICKUP
-    for t in (11, 12, 20, 30):
-        assert f.update(ZONE, 0, t).action is None
-        assert f.state == State.PICKUP
+    assert f.update(ZONE, 0, 30).motion == "picked_up_unconfirmed"
+    assert f.state == State.PAUSED
 
 
 def test_pickup_waits_for_receipt_with_changed_route_while_marker_still_near(config):
@@ -827,15 +821,15 @@ def test_full_delivery_using_minimap_without_receipts(config):
     assert f.update(IDLE, 0, 1.2).action == "menu_enter"
     assert f.update(ROAD, 0, 1.3).motion == "join_road"
     f.update(ZONE, 12, 2.)
-    assert f.state == State.PICKUP
+    assert f.state == State.DRIVE_TO_PICKUP
     f.update(ZONE, 0, 2.1)
     f.update(IDLE, 0, 2.2)
     f.update(ROAD, 0, 2.3)
-    assert f.state == State.DRIVE_TO_DROPOFF
-    f.update(ZONE, 12, 3.)
+    assert f.state == State.PICKUP
+    f.enter(State.DRIVE_TO_DROPOFF, 3., "deliver")
     for t in (3.1, 3.2, 3.3):
         f.update(IDLE, 0, t)
-    assert f.state == State.COMPLETE
+    assert f.phase == "deliver" and f.paid_orders == 0
 
 
 def test_route_only_exit_and_obstacle_override(config):
@@ -1012,3 +1006,15 @@ def test_post_calibration_single_low_health_cannot_request_repair(config):
     for i in range(5):
         intent = mission.update(replace(IDLE, health=.45), 0, (i+1)*.1)
         assert (intent.action == "/repaircar") == (i == 4)
+
+@pytest.mark.parametrize("leg", [State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF])
+def test_highway_run_044037_ticks_147_149(config, leg):
+    f = calibrated(config)
+    f.enter(leg, 0)
+    near = replace(ROAD, nav=Navigation(-.1758317, .10723, True, False, has_route_line=True))
+    for tick, lane in enumerate((-.13646, None, -.15417), 147):
+        intent = f.update(near, 10, tick / 10, lane_offset=lane, access_blocked=lane is None)
+        assert f.state == leg and f.on_delivery_leg
+        assert intent.action is None
+    f.update(IDLE, 0, 15)
+    assert f.on_delivery_leg

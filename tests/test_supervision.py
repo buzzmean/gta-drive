@@ -25,7 +25,7 @@ def test_low_fuel_finishes_delivery_then_latches_pause():
     mission.enter(State.DRIVE_TO_DROPOFF, 0)
     assert mission.update(replace(ROAD, fuel=.11), 25, .1).motion == "drive"
     mission.enter(State.DRIVE_TO_DROPOFF, 1, "deliver")
-    assert mission.update(ROAD, 0, 1.2, event=OrderEvent(4, "delivered", 1.2)).action is None
+    assert mission.update(ROAD, 0, 1.2, event=OrderEvent(4, "paid", 1.2)).action is None
     assert mission.state == State.COMPLETE
     assert mission.update(ROAD, 0, 1.3).motion == "fuel_low_after_order"
     assert mission.state == State.PAUSED and not mission.control_ready

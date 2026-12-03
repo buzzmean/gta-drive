@@ -11,7 +11,7 @@ class ScreenReceipts:
         # The profile is populated from a verified QA capture, not guessed text.
         self.roi = profile["roi_xywh"]
         self.patterns = {stage: re.compile(profile[stage])
-                         for stage in ("accepted", "picked_up", "delivered")}
+                         for stage in ("accepted", "picked_up", "paid") if stage in profile}
         if any("id" not in p.groupindex for p in self.patterns.values()):
             raise ValueError("Receipt expressions must capture the server order ID as (?P<id>...)")
         self.ocr = ocr
@@ -59,8 +59,8 @@ class ScreenReceipts:
                 self.seen.add(identifier)
             return None
         expected = ((stage == "picked_up" and mission.state == State.PICKUP)
-                    or (stage == "delivered" and mission.state == State.DRIVE_TO_DROPOFF and mission.phase == "deliver" and stopped))
-        if expected and self.observed_at >= mission.since and previous == token and self.bound == (identifier, mission.order_id) and token not in self.consumed:
+                    or (stage == "paid" and mission.state == State.DRIVE_TO_DROPOFF and mission.phase == "deliver" and stopped))
+        if expected and stopped and self.observed_at >= mission.since and previous == token and self.bound == (identifier, mission.order_id) and token not in self.consumed:
             self.consumed.add(token)
             return OrderEvent(mission.order_id, stage, self.observed_at)
         return None

@@ -166,3 +166,24 @@ def test_smooth_keyboard_does_not_require_virtual_driver():
     assert ctl.backend == "keyboard_smooth"
     ctl.write(0, 0, 0)
     assert not ctl.pad.held
+
+
+@pytest.mark.parametrize("speed,target,ceiling",[(0,60,.25),(5,60,.25),(14,60,.25),(30,60,.65),(0,16,.25)])
+def test_launch_request_is_capped_even_when_target_jumps_to_cruise(speed,target,ceiling):
+    ctl=Control.__new__(Control)
+    ctl.gamepad=Mock()
+    ctl.gamepad.drive.return_value=(.1,0.,0.)
+    ctl.device=Mock()
+    ctl.held=set()
+    ctl.active=True
+    ctl.emergency=False
+    ctl.done=Event()
+    ctl.sample=Sample(0,speed,0,target,0,None,"navigate")
+    ctl.output_reason="navigate"
+    ctl.brake_guard=BrakeGuard()
+    ctl.brake_reading=speed
+    ctl.apply({"w"})
+    requested=ctl.gamepad.drive.call_args.args[0]
+    assert 0<requested<=ceiling
+    if speed==30:
+        assert requested>.25

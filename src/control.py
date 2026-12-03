@@ -214,7 +214,7 @@ class Control(AbstractContextManager):
     def apply(self, keys):
         if self.gamepad is not None:
             speed = self.sample.speed or 0
-            gas = min(.25 if self.sample.target <= 18 else .65,
+            gas = min(.25 if self.sample.target <= 18 or speed < 15 else .65,
                       max(.04, (self.sample.target-speed)/55)) if "w" in keys else 0.
             brake = min(1., max(.18, (speed-self.sample.target)/30)) if "s" in keys else 0.
             if "reverse" in keys:

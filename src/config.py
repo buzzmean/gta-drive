@@ -99,6 +99,9 @@ def load_config(path=DEFAULT_CONFIG):
             and .004 <= camera["mouse_step_interval"] <= .05):
         raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
+    flow = d.setdefault("recovery_flow_px_per_s", 1.)
+    if isinstance(flow, bool) or not isinstance(flow, (int,float)) or not .1 <= flow <= 30:
+        raise ValueError("Invalid driving.recovery_flow_px_per_s")
     value = d.setdefault("recovery_progress_m", 4.)
     if isinstance(value, bool) or not isinstance(value, (int,float)) or not 2 <= value <= 30:
         raise ValueError("Invalid driving.recovery_progress_m")

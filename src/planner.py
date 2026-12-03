@@ -236,7 +236,8 @@ class TaxiPlanner:
         elif speed <= 1 and not speed_estimated and previous_reason != "recovery_stop":
             self.forward_progress_allowed = True
         if (0 < elapsed <= .6 and not speed_estimated and previous_speed is not None
-                and speed >= 3 and previous_speed >= 3 and moving is not None and moving >= 1):
+                and speed >= 3 and previous_speed >= 3 and moving is not None
+                and moving/elapsed >= self.d["recovery_flow_px_per_s"]):
             distance = (speed+previous_speed)*.5/3.6*elapsed
             if previous_reason in ("stuck_reverse", "uturn_reverse"):
                 self.forward_progress_m = max(0., self.forward_progress_m-distance)

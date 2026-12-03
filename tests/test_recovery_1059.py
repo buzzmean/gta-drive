@@ -62,3 +62,15 @@ def test_coasting_after_reverse_cannot_be_counted_as_forward_progress():
     for i in range(31,40):
         p.decide(scene(),hud,Intent("join_road"),5,i*.1)
     assert p.forward_progress_m>0
+
+
+@pytest.mark.parametrize("interval",[.05,.1,.2])
+def test_progress_uses_flow_per_second_instead_of_one_pixel_per_tick(interval):
+    p=TaxiPlanner(load_config())
+    p.reverse_attempts=2
+    hud=HUD(.9,.9,Navigation(0.,has_route_line=True))
+    # Recorded 11:09 run: speed 7–13, optical flow ~0.2–0.7 per 0.1 s.
+    for i in range(round(1.7/interval)+1):
+        p.decide(replace(scene(),visual_motion=3*interval),hud,Intent("join_road"),10,i*interval)
+    assert p.reverse_attempts==0
+    assert p.forward_progress_m<4

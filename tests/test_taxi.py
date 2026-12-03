@@ -149,6 +149,37 @@ def test_dialog_requires_center_panel_and_content(config):
     assert not central_dialog_visible(frame)
 
 
+def test_real_taxi_phone_menu_is_detected_and_camera_is_not_restarted(config):
+    from pathlib import Path
+    frame = cv2.imread(str(Path(__file__).parent / "fixtures/taxi_menu_0625.jpg"))
+    assert central_dialog_visible(frame)
+    assert not central_dialog_visible(frame*0)
+    menu = replace(IDLE, dialog_open=True)
+    f = calibrated(config)
+    f.enter(State.TAKE_ORDER, 0)
+    first = f.update(IDLE, 0, 1)
+    assert first.action == "/cmenu"
+    assert f.order_menu_active
+    step = config["timing"]["menu_step_delay"]
+    assert f.update(menu, 0, 1+step+.01, camera_issue="rear_lights_unconfirmed").action == "select_delivery"
+    assert f.update(menu, 0, 1+2*step+.02, camera_issue="rear_lights_unconfirmed").action == "menu_enter"
+    assert f.state == State.TAKE_ORDER and f.camera_attempts == 0
+    # A closed menu exposes the real scene: a bad camera still vetoes movement.
+    out = f.update(ROAD, 0, 2.5, camera_issue="oblique_ego_view", accepted=True)
+    assert out.motion == "camera_align" and out.action == "camera_coarse"
+
+
+def test_calibration_closes_visible_menu_before_camera_search(config):
+    f = TaxiFSM(config)
+    f.resume_stage = State.TAKE_ORDER, "start_delivery"
+    menu = replace(IDLE, dialog_open=True)
+    out = f.update(menu, 0, 0, camera_issue="rear_lights_unconfirmed")
+    assert out.action == "close_menu" and f.camera_attempts == 0
+    assert f.resume_stage == (State.TAKE_ORDER, "open")
+    assert f.update(menu, 0, .1, camera_issue="rear_lights_unconfirmed").action is None
+    assert not f.control_ready and "dialog_open" in f.calibrate_blockers
+
+
 def test_repair_priority_resume_and_cooldown(config):
     f = calibrated(config)
     f.enter(State.DRIVE_TO_DROPOFF, 0)
@@ -652,14 +683,16 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     monkeypatch.setattr(drive, "LiveScreenCapture", lambda region: nullcontext(stream))
     model = Mock()
     model.analyze.side_effect = lambda _: replace(scene, ego_box=None, camera_mode="third_person",
-                                                   camera_issue=None if turns else "oblique_ego_view")
+        camera_issue=("rear_lights_unconfirmed" if "/cmenu" in issued and "menu_enter" not in issued
+                      else None if turns else "oblique_ego_view"))
     monkeypatch.setattr(drive, "Perception", lambda *args: model)
     meter = Mock()
     meter.read.return_value = 0
     meter.ocr.side_effect = lambda *a, **kw: ([["Заказ №123 принят", .99]], 0) if "menu_enter" in issued else ([], 0)
     monkeypatch.setattr(drive, "Speedometer", lambda *args: meter)
     sensors = Mock()
-    sensors.read.side_effect = lambda *a, **kw: ROAD if "menu_enter" in issued else IDLE
+    sensors.read.side_effect = lambda *a, **kw: (ROAD if "menu_enter" in issued
+                                                else replace(IDLE, dialog_open="/cmenu" in issued))
     monkeypatch.setattr(drive, "HUDPerception", lambda cfg: sensors)
     driver = SimpleNamespace(active=True, emergency=False, done=Mock(), epoch=0,
                              gamepad=None, submit=Mock(side_effect=samples.append), observe_speed=Mock(),

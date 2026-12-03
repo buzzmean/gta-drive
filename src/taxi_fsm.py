@@ -153,12 +153,19 @@ class TaxiFSM:
     def stationary_hud(self, hud, speed):
         return speed == 0
 
+    @property
+    def order_menu_active(self):
+        return self.state == State.TAKE_ORDER and self.phase in (
+            "select_delivery", "start_delivery", "confirm", "retry")
+
     def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready, near_axis=False):
         blockers = []
         if not input_ready:
             blockers.append("input_not_ready")
         if speed != 0:
             blockers.append("speed_unreadable" if speed is None else "moving")
+        if hud.dialog_open:
+            blockers.append("dialog_open")
         if camera_issue:
             blockers.append(camera_issue)
         self.calibrate_blockers = tuple(blockers)
@@ -167,6 +174,13 @@ class TaxiFSM:
             self.ready_frames = 0
         self.ready_frames = self.ready_frames+1 if valid else 0
         self.last_ready = now if valid else None
+        if hud.dialog_open:
+            if input_ready and speed == 0 and now >= getattr(self, "menu_close_after", float("-inf")):
+                self.menu_close_after = now+.8
+                if self.resume_stage and self.resume_stage[0] == State.TAKE_ORDER:
+                    self.resume_stage = State.TAKE_ORDER, "open"
+                return Intent(action="close_menu")
+            return Intent("calibrate")
         if valid and lane_offset is not None and abs(lane_offset) <= .20:
             self.next_camera_attempt = max(self.next_camera_attempt, now+self.camera["settle_seconds"])
         if camera_issue and input_ready and speed == 0 and not hud.dialog_open:
@@ -342,7 +356,7 @@ class TaxiFSM:
                      and hud.health is not None and hud.fuel is not None and
                      ((hud.health < self.d['repair_threshold'] and now >= self.repair_after) or
                       (self.refuel_enabled and hud.fuel < self.d['fuel_threshold'] and now >= self.fuel_after)))
-        if not fresh or (self.control_ready and camera_issue) or (ordering and not servicing and
+        if not fresh or (self.control_ready and camera_issue and not self.order_menu_active) or (ordering and not servicing and
                 (not self.control_ready or bad_hud or not input_ready)):
             self.invalidate()
         if not fresh:

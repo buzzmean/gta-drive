@@ -158,7 +158,7 @@ def main(argv=None):
             if taxi:
                 raw_hud = taxi_hud.read(frame, scene.objects, vehicle_hud=reading is not None,
                                             find_pumps=mission.state == State.REFUEL or preview,
-                                            find_dialog=mission.state == State.TAKE_ORDER)
+                                            find_dialog=True)
                 hud_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
                 if control is not None and control.active and control.epoch != vitals_epoch:
                     vitals = VitalFilter()
@@ -276,7 +276,7 @@ def main(argv=None):
                     control.submit(sample)
                     continue
                 worker.valid_until = captured + .6
-                if pending is not None and not turning and pending[0] != "close_chat" and ((ai.auto_align and scene.camera_issue) or
+                if pending is not None and not turning and pending[0] != "close_chat" and ((ai.auto_align and scene.camera_issue and not mission.order_menu_active) or
                         (mission.state == State.TAKE_ORDER and not mission.stationary_hud(instruments, reading))):
                     worker.cancelled.set()
                     mission.invalidate()
@@ -368,6 +368,7 @@ def main(argv=None):
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
+                           dialog_open=instruments.dialog_open, order_menu_active=mission.order_menu_active,
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,

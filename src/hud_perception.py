@@ -222,6 +222,14 @@ class HUD:
 
 def central_dialog_visible(frame):
     """Require a bounded dark panel at screen center with visible UI content."""
+    # The phone-shaped taxi menu joins the dark vehicle in the threshold mask,
+    # so it is not necessarily a standalone rectangular external contour.
+    normalized = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
+    gray_ui = cv2.cvtColor(normalized, cv2.COLOR_BGR2GRAY)
+    title = cv2.matchTemplate(gray_ui[35:140, 205:435], hud_template('taxi_menu_title.png'),
+                             cv2.TM_CCOEFF_NORMED).max()
+    if title >= .85 and np.mean(gray_ui[160:270, 260:380] <= 85) >= .65:
+        return True
     h, w = frame.shape[:2]
     scale = min(1., 640 / w)
     if scale < 1:

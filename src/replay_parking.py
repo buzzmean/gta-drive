@@ -56,7 +56,7 @@ def replay(path, times=None, *, config=None):
             scene = ai.analyze(frame)
             model_time = monotonic()
             hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t,
-                               find_dialog=mission.state == State.TAKE_ORDER)
+                               find_dialog=True)
             raw = hud
             if mission.foot_active:
                 vitals = VitalFilter()

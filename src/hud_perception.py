@@ -36,7 +36,11 @@ def vehicle_hud_visible(frame):
 
 
 def engine_running(frame):
-    """Amazing HUD: a shaped green engine is on, a shaped grey engine is off."""
+    """Read icon colour: True=green, False=grey, None=unreadable.
+
+    Grey alone does not prove a stopped engine; temporal interpretation is
+    owned by the FSM (the icon can change while the engine is running).
+    """
     if not vehicle_hud_visible(frame):
         return None
     h, w = frame.shape[:2]

@@ -86,6 +86,8 @@ class TaxiFSM:
         self.road_frames = 0
         self.engine_frames = 0
         self.engine_stamp = None
+        self.engine_confirmed = False
+        self.engine_uncertain_since = None
         self.engine_wait = None
         self.engine_attempted_order = None
         self.camera_calibrated = False
@@ -100,11 +102,13 @@ class TaxiFSM:
             return None  # The reference legitimately stops the engine at the recipient.
         if self.engine_stamp is None or not 0 < now-self.engine_stamp <= .6:
             self.engine_frames = 0
+            self.engine_uncertain_since = None
         self.engine_stamp = now
         if self.engine_wait is not None:
             self.engine_frames = self.engine_frames+1 if hud.engine_running is True else 0
             if self.engine_frames >= 3:
                 self.engine_wait = None
+                self.engine_confirmed = True
                 self.engine_frames = 0
                 return None
             if now-self.engine_wait >= 5.:
@@ -112,11 +116,22 @@ class TaxiFSM:
             return Intent("engine_check")
         if hud.engine_running is not False:
             self.engine_frames = 0
+            self.engine_uncertain_since = None
+            if hud.engine_running is True:
+                self.engine_confirmed = True
             return None
+        if self.engine_confirmed:
+            # Grey is an ambiguous HUD observation, not proof of a stalled
+            # engine. Never toggle /en after a confirmed running observation.
+            if self.engine_uncertain_since is None:
+                self.engine_uncertain_since = now
+            if now-self.engine_uncertain_since >= 2.:
+                return self.pause("engine_state_uncertain")
+            return Intent("engine_check")
         self.engine_frames = self.engine_frames+1 if speed == 0 and not hud.dialog_open else 0
         if self.engine_frames >= 3 and input_ready:
             if self.engine_attempted_order == self.order_id:
-                return self.pause("engine_start_unconfirmed")
+                return self.pause("engine_state_uncertain")
             self.engine_attempted_order = self.order_id
             self.engine_wait = now
             self.engine_frames = 0

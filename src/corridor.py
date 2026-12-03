@@ -82,7 +82,9 @@ def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_tai
     if box:
         x1, y1, x2, y2 = box
         offset = abs((x1+x2)/2-w/2)/w
-        wide = x2-x1 > 2.5*(y2-y1)
+        # A visible flank already stretches the body past 2:1. Paired red
+        # lenses alone also occur in this oblique rear view; require symmetry.
+        wide = x2-x1 > 2.0*(y2-y1)
         if offset > .12 or (wide and not (
                 offset <= .06 and y2 >= .70*h and x2-x1 <= 3*(y2-y1)
                 and (not require_taillights or wide_rear_visible(frame, box)))):

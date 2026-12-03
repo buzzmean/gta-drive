@@ -55,13 +55,20 @@ def test_start_once_then_require_fresh_green_frames():
     assert mission.engine_wait is None
     for t in (.9, 1., 1.1):
         assert mission.update(hud, 0, t).action is None
-    assert mission.state == State.PAUSED
+    assert mission.state != State.PAUSED
+    for i in range(12, 31):
+        assert mission.update(hud, 0, i*.1).action is None
+    assert mission.pause_reason == "engine_state_uncertain"
 
 
 def test_no_start_when_running_and_pause_when_start_not_confirmed():
     mission, hud = mission_and_hud()
     for i in range(5):
         assert mission.update(replace(hud, engine_running=True), 0, i*.1).action is None
+    for t in (.5, .6, .7):
+        assert mission.update(hud, 0, t).action is None
+    assert mission.state != State.PAUSED
+    mission, hud = mission_and_hud()
     for t in (.5, .6):
         mission.update(hud, 0, t)
     assert mission.update(hud, 0, .7).action == "engine"

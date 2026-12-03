@@ -25,7 +25,7 @@ try {
         $env:VGAMEPAD_SKIP_VIGEMBUS_INSTALL = 'true'
         $padPackage = $packages | Where-Object { $_ -match '^vgamepad==' }
         & $python -m pip install $padPackage
-        if ($LASTEXITCODE -ne 0) { Write-Warning 'Optional vgamepad unavailable; using keyboard.' }
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'vgamepad unavailable: analog mode will refuse to drive. No automatic keyboard fallback.' }
     } finally { $env:VGAMEPAD_SKIP_VIGEMBUS_INSTALL = $previousSkip }
     New-Item models -ItemType Directory -Force | Out-Null
     $models = @(

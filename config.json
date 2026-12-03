@@ -1,4 +1,8 @@
 {
+  "controls": {
+    "backend": "analog", "throttle_rise_per_s": 0.6, "throttle_fall_per_s": 2.0,
+    "brake_rise_per_s": 2.0, "steering_rate_per_s": 1.2
+  },
   "refuel": {"enabled": false},
   "supervision": {
     "fuel_low_after_order": 0.12, "fuel_critical": 0.05, "hp_critical": 0.30,

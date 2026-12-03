@@ -621,7 +621,7 @@ def test_turn_waits_for_traffic_and_requires_visible_path(config, direction):
     sample = Sample(5, 0, 5, forward.target, forward.steer, None, forward.reason)
     for analog in (False, True):
         assert drive_decision(sample, 5, 5, analog)[0] == {key, "w"}
-        assert drive_decision(sample, 5.14, 5, analog)[0] == {key}
+        assert drive_decision(sample, 5.14, 5, analog)[0] == ({key, "w"} if analog else {key})
     assert step(6.5, 0).reason == "uturn_forward"
     scene.drivable_area[:] = 0
     for t in (6.51, 7.4, 9.):
@@ -759,6 +759,8 @@ def test_pad_guard_releases_lt_on_increasing_speed(monkeypatch):
     from src.control import BrakeGuard
     ctl = Control.__new__(Control)
     ctl.lock, ctl.held, ctl.gamepad = Lock(), set(), open_gamepad(Mock())
+    from threading import Event
+    ctl.active, ctl.emergency, ctl.done = True, False, Event()
     ctl.sample = Sample(10.,30,10.,0,.2,.2,"obstacle")
     ctl.brake_guard, ctl.brake_reading = BrakeGuard(), 30
     now = [10.]

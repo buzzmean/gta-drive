@@ -116,7 +116,10 @@ def main(argv=None):
         else:
             trace = stack.enter_context(TickLog(args.tick_log, **cfg['telemetry']))
             control = stack.enter_context(Control(
-                report_control, prefer_gamepad=taxi, window=GameWindow(cfg['supervision']['game_executables']),
+                report_control, prefer_gamepad=taxi and cfg["controls"]["backend"] == "analog",
+                require_gamepad=taxi and cfg["controls"]["backend"] == "analog",
+                analog_settings=cfg["controls"],
+                window=GameWindow(cfg['supervision']['game_executables']),
                 progress=ProgressWatchdog(cfg['supervision']) if taxi else None))
             control.trace = trace
             from .manual_input import ManualInputMonitor

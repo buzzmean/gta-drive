@@ -7,8 +7,14 @@ from .control import ScanKeyboard
 
 
 class XboxController:
-    def __init__(self, pad):
+    def __init__(self, pad, clock=monotonic, settings=None):
         self.pad = pad
+        self.clock = clock
+        self.last = clock()
+        self.axes = (0., 0., 0.)
+        self.longitudinal = ""
+        self.settings = settings or dict(throttle_rise_per_s=.6, throttle_fall_per_s=2.,
+                                        brake_rise_per_s=2., steering_rate_per_s=1.2)
         pad.reset()
         pad.update()
 
@@ -21,26 +27,51 @@ class XboxController:
     def set_steer(self, value):
         self.pad.left_joystick_float(x_value_float=max(-1., min(1., value)), y_value_float=0.)
 
-    def drive(self, throttle, brake, reverse, steer):
+    def drive(self, throttle, brake, reverse, steer, *, immediate=False):
         if sum(value > 0 for value in (throttle, brake, reverse)) > 1:
             raise ValueError("Conflicting longitudinal inputs")
         # GTA maps both actions onto LT. The controller authorizes them separately.
-        self.write(throttle, brake or reverse, steer)
+        now = self.clock()
+        dt = max(0., min(.032, now-self.last))
+        self.last = now
+        gas, stop, turn = self.axes
+        mode = "reverse" if reverse else "brake" if brake else ""
+        if mode and mode != self.longitudinal:
+            stop = 0.
+        self.longitudinal = mode
+        def approach(old, target, rate):
+            return old + max(-rate*dt, min(rate*dt, target-old))
+        if immediate:
+            values = (throttle, brake or reverse, steer)
+        else:
+            longitudinal = brake or reverse
+            # Never blend RT with LT, nor keep LT after reverse/brake veto.
+            values = (0. if longitudinal else approach(gas, throttle, self.settings[
+                          "throttle_rise_per_s" if throttle > gas else "throttle_fall_per_s"]),
+                      approach(stop, longitudinal, self.settings["brake_rise_per_s"]) if longitudinal else 0.,
+                      approach(turn, steer, self.settings["steering_rate_per_s"]))
+        self.write(*values)
+        return self.axes
 
     def write(self, throttle, brake, steer):
+        self.axes = (max(0., min(1., throttle)), max(0., min(1., brake)), max(-1., min(1., steer)))
+        throttle, brake, steer = self.axes
         self.set_throttle(throttle)
         self.set_brake(brake)
         self.set_steer(steer)
         self.pad.update()
 
 
-def open_gamepad(factory=None):
+def open_gamepad(factory=None, *, required=False, settings=None):
     try:
         if factory is None:
             import vgamepad
             factory = vgamepad.VX360Gamepad
-        return XboxController(factory())
+        return XboxController(factory(), settings=settings)
     except (ImportError, OSError, RuntimeError, AssertionError, AttributeError) as exc:
+        if required:
+            raise RuntimeError("Analog input unavailable: install ViGEmBus, then retry. "
+                               "No keyboard fallback was started.") from exc
         print(f"Xbox unavailable ({exc}); using SendInput.", flush=True)
         return None
 

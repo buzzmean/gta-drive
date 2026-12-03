@@ -124,9 +124,17 @@ def drive_decision(sample, now, epoch, analog=False):
             return {"reverse", "d" if sample.steering > 0 else "a"}, sample.reason
         return RELEASED, "recovery_stop"
     held_turn = sample.reason in ("uturn_forward", "exit_forward")
-    pulse_time = elapsed if not analog or held_turn else 0.
+    pulse_time = elapsed if not analog else 0.
     keys = keys_for(speed, sample.target, sample.steering, pulse_time,
                     lane_offset=sample.steering if sample.taxi_state else sample.lane, fresh=fresh)
+    if analog and speed is not None and sample.target > 0:
+        # Continuous proportional throttle, independent of PWM phase; smaller
+        # dead band avoids repeated 5 km/h launch/coast oscillations.
+        keys.discard("w")
+        if speed < sample.target-1 and "s" not in keys:
+            keys.add("w")
+        if abs(sample.steering) >= STEER_DEAD_ZONE:
+            keys.add("d" if sample.steering > 0 else "a")
     if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "stuck_unrecoverable",
                           "camera_align", "camera_misaligned")
             and fresh and speed is not None and 0 < speed < MIN_BRAKE_SPEED):
@@ -145,7 +153,7 @@ def drive_decision(sample, now, epoch, analog=False):
         action = "coast"
     elif speed == sample.target:
         action = "at_target"
-    elif speed >= sample.target - 5:
+    elif speed >= sample.target - (1 if analog else 5):
         action = "coast"
     elif "w" in keys:
         action = "launch" if speed == 0 else "throttle"
@@ -159,13 +167,13 @@ class Control(AbstractContextManager):
     window = progress = pause_reason = None
     ever_active = False
 
-    def __init__(self, report, *, prefer_gamepad=False, window=None, progress=None):
+    def __init__(self, report, *, prefer_gamepad=False, require_gamepad=False, analog_settings=None, window=None, progress=None):
         from .game_input import open_gamepad
         from pynput import keyboard
         self.window, self.progress = window, progress
         self.keyboard = keyboard
         self.device = ScanKeyboard()
-        self.gamepad = open_gamepad() if prefer_gamepad else None
+        self.gamepad = open_gamepad(required=require_gamepad, settings=analog_settings) if prefer_gamepad else None
         self.throttle_since_tick = False
         self.trace = None
         self.last_output = None
@@ -192,7 +200,7 @@ class Control(AbstractContextManager):
             return observed
 
     def trace_output(self, **values):
-        if "w" in self.held:
+        if "w" in self.held or values.get("gas", 0.) > 0:
             self.throttle_since_tick = True
         if getattr(self, "trace", None):
             signature = (self.sample.frame_id, self.output_reason, frozenset(self.held), tuple(values.items()))
@@ -203,7 +211,8 @@ class Control(AbstractContextManager):
     def apply(self, keys):
         if self.gamepad is not None:
             speed = self.sample.speed or 0
-            gas = min(.85, max(.10, (self.sample.target-speed)/55)) if "w" in keys else 0.
+            gas = min(.25 if self.sample.target <= 18 else .65,
+                      max(.04, (self.sample.target-speed)/55)) if "w" in keys else 0.
             brake = min(1., max(.18, (speed-self.sample.target)/30)) if "s" in keys else 0.
             if "reverse" in keys:
                 brake = .32
@@ -211,21 +220,37 @@ class Control(AbstractContextManager):
             try:
                 if ("space" in keys) != ("space" in self.held):
                     self.device.send("space", "space" in keys)
-                self.gamepad.drive(gas, brake if "s" in keys else 0., brake if "reverse" in keys else 0., steer)
+                safety = (self.emergency or self.done.is_set() or not self.active or
+                          (self.sample.target <= 0 and "reverse" not in keys) or
+                          self.output_reason in ("frame_timeout", "waiting_frame", "ocr_timeout", "recovery_stop"))
+                # Safety commands and releases bypass smoothing completely.
+                gas, actual_lt, steer = self.gamepad.drive(
+                    gas, brake if "s" in keys else 0., brake if "reverse" in keys else 0., steer,
+                    immediate=safety)
             except (OSError, RuntimeError) as exc:
-                print(f"Xbox disconnected ({exc}); switching to SendInput.", flush=True)
+                print(f"PAUSED reason=input_backend_lost ({exc}); no keyboard fallback.", flush=True)
+                try:
+                    self.gamepad.write(0., 0., 0.)
+                except (OSError, RuntimeError):
+                    pass
                 if "space" in keys or "space" in self.held:
                     self.device.send("space", False)
                 self.gamepad = None
+                self.active = False
+                self.pause_reason = "input_backend_lost"
+                self.epoch = monotonic()
+                self.done.set()
                 self.held.clear()
                 self.brake_guard.released()
+                self.output_reason = "input_backend_lost"
+                self.trace_output(backend="unavailable")
                 return
             if "s" in keys-self.held:
                 self.brake_guard.pressed(monotonic(), self.brake_reading)
             if "s" in self.held-keys:
                 self.brake_guard.released()
             self.held = set(keys)
-            self.trace_output(backend="gamepad", gas=gas, brake=brake if "s" in keys else 0., reverse=brake if "reverse" in keys else 0., steer=steer)
+            self.trace_output(backend="gamepad", gas=gas, brake=actual_lt if "s" in keys else 0., reverse=actual_lt if "reverse" in keys else 0., steer=steer)
             return
         for k in self.held-keys:
             self.device.send(k, False)
@@ -317,7 +342,8 @@ class Control(AbstractContextManager):
 
     def throttle_released(self):
         with self.lock:
-            return 'w' not in self.held and 'reverse' not in self.held
+            return ('w' not in self.held and 'reverse' not in self.held and
+                    (self.gamepad is None or self.gamepad.axes[:2] == (0., 0.)))
 
     def input_allowed(self, epoch):
         with self.lock:

@@ -88,6 +88,8 @@ class TaxiFSM:
         self.engine_stamp = None
         self.engine_wait = None
         self.engine_attempted_order = None
+        self.camera_calibrated = False
+        self.camera_loss_frames = 0
 
     def engine_guard(self, hud, speed, now, input_ready):
         if self.foot_active:
@@ -197,6 +199,8 @@ class TaxiFSM:
             "personal_work_wait", "personal_work_closed")
 
     def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready, near_axis=False):
+        if camera_issue is None:
+            self.camera_loss_frames = 0
         blockers = []
         if not input_ready:
             blockers.append("input_not_ready")
@@ -225,6 +229,8 @@ class TaxiFSM:
             return self.camera_guard(camera_issue, now, lane_offset, near_axis)
         if self.ready_frames >= self.preflight["frames"]:
             self.control_ready = True
+            self.camera_calibrated = True
+            self.camera_loss_frames = 0
             self.reset_camera()
             state, phase = self.resume_stage or (State.TAKE_ORDER, "open")
             self.resume_stage = None
@@ -243,6 +249,8 @@ class TaxiFSM:
         self.cycle_view_now = False
 
     def begin_camera_check(self):
+        self.camera_calibrated = False
+        self.camera_loss_frames = 0
         self.reset_camera()
         if self.camera["auto_align"]:
             self.camera_phase = "CAMERA_ALIGN"
@@ -254,6 +262,14 @@ class TaxiFSM:
 
     def camera_guard(self, issue, now, lane_offset=None, near_axis=False):
         self.cycle_view_now = False
+        if self.camera_calibrated:
+            self.camera_loss_frames = self.camera_loss_frames+1 if issue else 0
+            if issue:
+                # Once driving has been authorized, loss of visual evidence
+                # must stop the car, not start another blind camera orbit.
+                if self.camera_loss_frames >= 3:
+                    return self.pause("camera_misaligned")
+                return Intent("camera_align")
         if not self.camera["auto_align"]:
             return None
         if self.camera_phase == "FAILED":

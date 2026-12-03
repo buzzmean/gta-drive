@@ -163,7 +163,9 @@ def _decode_objects(raw, transform, size, fov, exclude_ego=True, ego_mask=None):
                         left, top, right, bottom = ego_mask
                         overlap = (max(0, min(x2, right*w)-max(x1, left*w))
                                    * max(0, min(y2, bottom*h)-max(y1, top*h)))
-                        if overlap >= .80*(x2-x1)*(y2-y1):
+                        large_centered_body = ((x2-x1) >= .30*w and (y2-y1) >= .22*h
+                                               and abs((x1+x2)/2-w/2) <= .15*w and y2 >= .65*h)
+                        if overlap >= (.55 if large_centered_body else .80)*(x2-x1)*(y2-y1):
                             continue
                 boxes.append([int(x1), int(y1), int(x2-x1), int(y2-y1)])
                 confidences.append(float(score))

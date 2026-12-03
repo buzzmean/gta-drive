@@ -168,7 +168,9 @@ def test_real_taxi_phone_menu_is_detected_and_camera_is_not_restarted(config):
     assert f.state == State.TAKE_ORDER and f.camera_attempts == 0
     # A closed menu exposes the real scene: a bad camera still vetoes movement.
     out = f.update(ROAD, 0, 2.5, camera_issue="oblique_ego_view", accepted=True)
-    assert out.motion == "camera_align" and out.action == "camera_coarse"
+    assert out.motion == "camera_align" and out.action is None
+    # Already calibrated: stop for lost orientation, never orbit behind a menu.
+    assert f.camera_attempts == 0
 
 
 def test_calibration_closes_visible_menu_before_camera_search(config):

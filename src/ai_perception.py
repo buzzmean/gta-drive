@@ -1,7 +1,7 @@
 import ctypes
 import sys
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan2, radians, tan
 from pathlib import Path
 from time import perf_counter
@@ -12,7 +12,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .corridor import (hood_view_issue, third_person_issue, rear_body_profile, appearance_supported_pavement,
-                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity, orange_front_hood)
+                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity, orange_front_hood, perspective_lane_tube)
 from .config import DEFAULT_EGO_MASK
 from .road_surface import surface_tensor, surface_mask, refine_road
 
@@ -265,6 +265,9 @@ class Scene:
     rear_lamps_confirmed: bool = False
     camera_body_aspect: float | None = None
     rear_orientation_held: bool = False
+    rear_orientation_verified: bool = False
+    camera_axis_locked: bool = False
+    lane_geometry_held: bool = False
 
     @property
     def camera_misaligned(self):
@@ -287,6 +290,7 @@ class Perception:
     surface = None
     axial_profile = None
     axial_tolerance = .025
+    axial_release_tolerance = .035
     max_body_aspect = 1.65
     allow_rear_tracking = False
     auto_align = False
@@ -303,6 +307,9 @@ class Perception:
         self.previous_view = None
         self.rear_view = RearViewContinuity()
         self.rear_orientation_verified = False
+        self.rear_axis_locked = False
+        self.previous_lane = None
+        self.previous_lane_stamp = float("-inf")
         self.fov = fov
 
     def warm_up(self):
@@ -376,14 +383,26 @@ class Perception:
                 issue = "camera_pitch_low"
         raw_issue = issue
         if not self.allow_rear_tracking:
-            self.rear_orientation_verified = False
+            self.rear_orientation_verified = self.rear_axis_locked = False
         centered = axis is not None and abs(axis) <= self.axial_tolerance
-        positive_rejection = issue not in (None, "rear_lights_unconfirmed", "rear_axis_unconfirmed", "camera_pitch_low")
-        if positive_rejection or (axis is not None and not centered):
-            self.rear_orientation_verified = False
+        # An offset is not evidence that the rear became the front. Keep the
+        # hemisphere separate from the operational axis, which has hysteresis.
+        positive_rejection = issue not in (None, "rear_lights_unconfirmed", "rear_axis_unconfirmed",
+                                           "camera_pitch_low", "rear_axis_left", "rear_axis_right")
+        if positive_rejection:
+            self.rear_orientation_verified = self.rear_axis_locked = False
         if rear_confirmed and centered and not positive_rejection:
             self.rear_orientation_verified = True
-        held = bool(self.allow_rear_tracking and self.rear_orientation_verified and centered
+        if centered and self.rear_orientation_verified:
+            self.rear_axis_locked = True
+        elif axis is not None and abs(axis) > self.axial_release_tolerance:
+            self.rear_axis_locked = False
+        axis_allowed = bool(centered or (self.allow_rear_tracking and self.rear_orientation_verified
+                                         and self.rear_axis_locked and axis is not None
+                                         and abs(axis) <= self.axial_release_tolerance))
+        if axis_allowed and issue in ("rear_axis_left", "rear_axis_right"):
+            issue = "camera_pitch_low" if low_pitch else None
+        held = bool(self.allow_rear_tracking and self.rear_orientation_verified and axis_allowed
                     and issue == "rear_lights_unconfirmed")
         # Missing lamp colour is not a camera rotation. A held orientation still
         # requires a measured body and all normal road / obstacle checks below.
@@ -398,7 +417,7 @@ class Perception:
             # Tracking smoke over the lamps cannot waive the axial check.
             if axis is None and not self.rear_view.tracked:
                 issue = "rear_axis_unconfirmed"
-            elif axis is not None and abs(axis) > self.axial_tolerance:
+            elif axis is not None and not axis_allowed:
                 issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
             if issue is None:
                 objects = exclude_observed_body(objects, observed_body)
@@ -417,12 +436,29 @@ class Perception:
                 ms = 1000*(perf_counter()-start)
         scene = Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
                       motion, issue, ego_box, ego_mask=self.ego_mask, rear_grass=tuple(ground))
+        # A segmentation island must not replace the established lane for one
+        # frame. Reuse its target only if this CURRENT road mask confirms every
+        # row of the perspective tube, in the same active camera epoch.
+        now = self.rear_view.clock() if self.auto_align else perf_counter()
+        if not self.allow_rear_tracking:
+            self.previous_lane = None
+        if (self.allow_rear_tracking and self.previous_lane is not None
+                and 0 <= now-self.previous_lane_stamp <= .6
+                and not perspective_lane_tube(scene)
+                and perspective_lane_tube(replace(scene,lane=self.previous_lane))):
+            scene.lane = self.previous_lane
+            scene.lane_geometry_held = True
+        if not scene.camera_issue and perspective_lane_tube(scene):
+            self.previous_lane = scene.lane
+            self.previous_lane_stamp = now
         scene.camera_raw_issue = raw_issue
         scene.camera_axis_error = axis
         scene.refined_road_ratio = refined_ratio
         scene.rear_lamps_confirmed = rear_confirmed
         scene.camera_body_aspect = aspect
         scene.rear_orientation_held = held
+        scene.rear_orientation_verified = self.rear_orientation_verified
+        scene.camera_axis_locked = self.rear_axis_locked
         if self.auto_align and self.require_taillights:
             scene.rear_view_tracked = self.rear_view.tracked
             scene.rear_tracking_inliers = self.rear_view.inliers

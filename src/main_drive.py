@@ -106,6 +106,7 @@ def main(argv=None):
         ai.require_taillights = cfg["camera"]["require_taillights"]
         ai.axial_profile = cfg["camera"]["axial_profile"]
         ai.axial_tolerance = cfg["camera"]["axial_tolerance"]
+        ai.axial_release_tolerance = cfg["camera"]["axial_release_tolerance"]
         ai.max_body_aspect = cfg["camera"]["max_body_aspect"]
         ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
         taxi_hud = HUDPerception(cfg)
@@ -201,7 +202,8 @@ def main(argv=None):
                     camera_axis_error=scene.camera_axis_error,rear_lamps_confirmed=scene.rear_lamps_confirmed,
                     camera_body_aspect=scene.camera_body_aspect,
                     rear_view_tracked=scene.rear_view_tracked,rear_tracking_inliers=scene.rear_tracking_inliers,
-                    rear_orientation_held=scene.rear_orientation_held,
+                    rear_orientation_held=scene.rear_orientation_held, lane_geometry_held=scene.lane_geometry_held,
+                    rear_orientation_verified=scene.rear_orientation_verified, camera_axis_locked=scene.camera_axis_locked,
                     tracking_enabled=ai.allow_rear_tracking,speed=reading)))
             else:
                 camera_history.clear()
@@ -468,7 +470,8 @@ def main(argv=None):
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
                            camera_raw_issue=scene.camera_raw_issue, rear_view_tracked=scene.rear_view_tracked,
                            rear_tracking_inliers=scene.rear_tracking_inliers,
-                           rear_orientation_held=scene.rear_orientation_held,
+                           rear_orientation_held=scene.rear_orientation_held, lane_geometry_held=scene.lane_geometry_held,
+                           rear_orientation_verified=scene.rear_orientation_verified, camera_axis_locked=scene.camera_axis_locked,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,
                            action=motion.action or intent.action, previous_state=before.state.value,

@@ -56,3 +56,13 @@ def test_bright_body_fallback_never_waives_rear_or_side_checks(name):
     for gain,bias in ((1.,0),(.8,40),(1.,65)):
         scene=perception.analyze(cv2.convertScaleAbs(frame,alpha=gain,beta=bias))
         assert scene.camera_misaligned
+
+
+def test_small_axis_excursion_does_not_forget_rear_before_smoke():
+    p=ai()
+    assert p.analyze(cv2.imread(str(ROOT/'tests/fixtures/rear_1447/00.jpg'))).camera_issue is None
+    p.allow_rear_tracking=True
+    excursion=p.analyze(cv2.imread(str(ROOT/'tests/fixtures/rear_1506/23.jpg')))
+    assert excursion.camera_issue is None
+    restored=p.analyze(cv2.imread(str(ROOT/'tests/fixtures/rear_1506/31.jpg')))
+    assert restored.camera_issue is None and restored.rear_orientation_held

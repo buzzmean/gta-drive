@@ -28,6 +28,7 @@ def replay(path, times=None, *, config=None):
     ai.require_taillights = cfg["camera"]["require_taillights"]
     ai.axial_profile = cfg["camera"]["axial_profile"]
     ai.axial_tolerance = cfg["camera"]["axial_tolerance"]
+    ai.axial_release_tolerance = cfg["camera"]["axial_release_tolerance"]
     ai.max_body_aspect = cfg["camera"]["max_body_aspect"]
     ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()

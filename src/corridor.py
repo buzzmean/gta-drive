@@ -453,6 +453,28 @@ def appearance_supported_pavement(frame, road, mask=DEFAULT_EGO_MASK):
     return cv2.resize(supported.astype(np.uint8), road.shape[::-1], interpolation=cv2.INTER_NEAREST)
 
 
+def perspective_lane_tube(scene):
+    """Check every row of a near lane tube, narrowing toward its vanishing end."""
+    if (scene.camera_issue or scene.camera_mode != "third_person" or scene.lane is None
+            or abs(scene.lane.lane_offset) > .25):
+        return False
+    road=scene.drivable_area
+    h,w=road.shape
+    roof=scene.ego_mask[1]
+    far=round(max(roof-.10,min(roof-.04,scene.lane.center[1]/h))*h)
+    near=round((roof-.012)*h)
+    if near-far < .025*h:
+        return False
+    for y in range(far,near+1):
+        fraction=(near-y)/(near-far)
+        center=(1-fraction)*.5+fraction*scene.lane.center[0]/w
+        half=.04*(1-fraction)+.018*fraction
+        row=road[y,int((center-half)*w):int((center+half)*w)]
+        if not row.size or row.mean() < .6:
+            return False
+    return True
+
+
 def forward_candidate(scene, direction, lookahead_m=35.):
     """Sample visible pavement above the configured body mask."""
     road = scene.drivable_area
@@ -513,6 +535,8 @@ def forward_candidate(scene, direction, lookahead_m=35.):
                 break
         else:
             return Candidate(0, Corridor.CONFIRMED, "centered_lane_asphalt")
+    if direction == 0 and perspective_lane_tube(scene):
+        return Candidate(0, Corridor.CONFIRMED, "perspective_lane_asphalt")
     if direction and scene.lane and direction*scene.lane.lane_offset > 0:
         edge = scene.ego_mask[0 if direction < 0 else 2]
         lo, hi = sorted((edge, edge + direction*.08))

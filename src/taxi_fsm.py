@@ -258,6 +258,14 @@ class TaxiFSM:
         return self.phase_to(phase, now)
 
     @property
+    def vital_service(self):
+        if self.state == State.REPAIR:
+            return "health"
+        if self.state == State.REFUEL and self.phase in ("fill", "restart"):
+            return "fuel"
+        return None
+
+    @property
     def on_delivery_leg(self):
         return self.state in (State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF) and self.phase in ("open", "JOIN_ROAD")
 

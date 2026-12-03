@@ -197,6 +197,29 @@ def _evaluate(scene, direction, shoulder_path):
         return Candidate(direction, Corridor.UNKNOWN, "boundaries_unseen")
     return Candidate(direction, Corridor.CONFIRMED, "continuous_width_and_margin")
 
+def curved_pavement(scene, direction, reach=1.):
+    """Check successive cross sections of a turn from the roof toward the horizon."""
+    road = scene.drivable_area
+    h, w = road.shape
+    roof = scene.ego_mask[1]
+    # The strips overlap, so a separated shoulder patch cannot authorize a turn.
+    shoulder = scene.ego_mask[0 if direction < 0 else 2] + direction*.035
+    paths = [(.5+direction*.03, .5+direction*.16)]
+    if direction:
+        paths.append((shoulder, shoulder+direction*.04))
+    for start, end in paths:
+        for i in range(5):
+            fraction = reach*i/4
+            x = start + (end-start)*fraction
+            y = roof-.02-.08*fraction
+            strip = road[int((y-.012)*h):int((y+.012)*h), int((x-.045)*w):int((x+.045)*w)]
+            if not strip.size or np.any(strip.mean(axis=1) < .55):
+                break
+        else:
+            return True
+    return False
+
+
 def forward_candidate(scene, direction):
     """Sample visible pavement above the configured body mask."""
     road = scene.drivable_area

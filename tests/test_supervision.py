@@ -185,3 +185,21 @@ def test_stationary_arc_background_change_never_counts_as_damage(stage, speed):
     mission.enter(stage, 0)
     for i, hp in enumerate([.60, .85, .90] + [.60]*8):
         assert mission.vital_issue(replace(ROAD, health=hp), i*.08, speed) is None
+
+
+def test_console_uses_confirmed_vitals_during_repeated_bright_arc_readings(capsys):
+    from src.main_drive import report_control
+    from src.hud_perception import VitalFilter
+    filt = VitalFilter()
+    for i in range(35):
+        bright = 5 <= i <= 25
+        row = filt.update(replace(ROAD, health=.97 if bright else .80,
+                                  fuel=1. if bright else .63), i/20)
+        sample = Sample(i/20, 1, i/20, 0, 0, None, "no_confirmed_exit",
+                        taxi_state="DRIVE_TO_DROPOFF", health=row.health, fuel=row.fuel)
+        report_control(sample, 1, set(), sample.reason)
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 35 and all("hp=80% fuel=63%" in line for line in lines)
+    for i in range(35, 38):
+        serviced = filt.update(replace(ROAD, fuel=1.), i/20, service="fuel")
+    assert serviced.fuel == 1.

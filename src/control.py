@@ -109,8 +109,7 @@ def drive_decision(sample, now, epoch, analog=False):
     elapsed = now - epoch
     if sample.captured < epoch:
         return RELEASED, "waiting_frame" if elapsed <= SPEED_HOLD_SECONDS else "frame_timeout"
-    frame_ttl = SPEED_HOLD_SECONDS if sample.reason == "stuck_reverse" else .6
-    if now > sample.captured + frame_ttl:
+    if now > sample.captured + .6:
         return RELEASED, "frame_timeout"
     if (sample.reason == "lane_lost" and sample.lane_missing_since is not None
             and now <= sample.lane_missing_since + .5):

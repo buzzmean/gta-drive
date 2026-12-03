@@ -216,19 +216,37 @@ class VitalFilter:
     """One sample per captured frame, independent histories for the two arcs."""
     def __init__(self):
         self.bars = {name: deque(maxlen=3) for name in ("health", "fuel")}
+        self.accepted = {}
+        self.rising = {}
 
-    def update(self, hud, now):
+    def update(self, hud, now, *, service=None):
         result = {}
         for name, history in self.bars.items():
             value = getattr(hud, name)
-            if history and not 0 < now-history[-1][0] <= .6:
+            dt = now-history[-1][0] if history else 0.
+            if history and not 0 < dt <= .6:
                 history.clear()
+                self.accepted.pop(name, None)
+                self.rising.pop(name, None)
             if value is None:
+                self.rising.pop(name, None)
                 result[name] = None
                 continue
+            primed = len(history) == 3
             history.append((now, value))
             values = [v for _, v in history]
-            result[name] = median(values) if len(values) == 3 else value
+            current = median(values) if len(values) == 3 else value
+            baseline = self.accepted.get(name, current)
+            if primed and name != service and current > baseline+.003*dt:
+                start, level = self.rising.get(name, (now, current))
+                if abs(current-level) > .025:
+                    start, level = now, current
+                self.rising[name] = start, level
+                if now-start < 8.:
+                    current = min(current, baseline+.003*dt)
+            else:
+                self.rising.pop(name, None)
+            self.accepted[name] = result[name] = current
         return replace(hud, **result)
 
 

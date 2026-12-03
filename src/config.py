@@ -78,6 +78,9 @@ def load_config(path=DEFAULT_CONFIG):
             and .3 <= camera["settle_seconds"] <= 2):
         raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
+    if not (.15 < d.setdefault("edge_return_offset", .35) < 1
+            and type(d.setdefault("max_reverse_attempts", 3)) is int and d["max_reverse_attempts"] > 0):
+        raise ValueError("Invalid edge return or recovery settings")
     if not (0 < d.setdefault("yard_speed", 16) <= 18 and
             1.2 <= d.setdefault("exit_turn_seconds", 1.4) <= 1.6):
         raise ValueError("Invalid yard speed or exit turn duration")

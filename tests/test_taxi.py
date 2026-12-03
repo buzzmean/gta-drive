@@ -291,7 +291,7 @@ def test_join_road_from_courtyard_then_follow_line(config, leg):
     def step(hud, view, t, speed=0):
         intent = f.update(hud, speed, t, on_road=p.on_road(view))
         return p.decide(view, hud, intent, speed, t, recovery_enabled=f.on_delivery_leg)
-    assert step(marker, scene, 0).target == 14
+    assert step(marker, scene, 0).target == 0  # isolated patch across the verge
     assert step(marker, scene, 1.3).reverse_until == 0
     road[:, 15:185] = 1
     captured = replace(scene, lane=Lane((100,60), 0, 0))
@@ -401,7 +401,7 @@ def test_asphalt_priority_and_directional_fork(config, sign):
         return p.decide(s, gps, Intent("drive"), 30, 0).steer
     steer(scene)
     steer(scene)
-    assert steer(scene)*sign > 0
+    assert steer(scene)*sign < 0
     straight = replace(scene, lane=Lane((100,60), 0, 0))
     assert abs(steer(straight)) <= .20
     opposite_side = slice(140, 200) if sign > 0 else slice(0, 60)
@@ -924,10 +924,43 @@ def test_stall_reverses_towards_asphalt_and_cancels_on_rear_obstacle(config):
         return planner.decide(scene, hud, Intent("join_road"), 0, t, throttle_applied=True)
     for t in (0., .1, .2):
         tick(t)
-    reverse = tick(1.4)
+    tick(1.2)
+    reverse = tick(1.8)
     assert reverse.reason == "stuck_reverse" and reverse.steer < 0 and reverse.rear_confirmed
-    sample = Sample(1.4, 0, 1.4, 0, reverse.steer, -.28, reverse.reason,
+    sample = Sample(1.8, 0, 1.8, 0, reverse.steer, -.28, reverse.reason,
                     reverse_until=reverse.reverse_until, rear_confirmed=reverse.rear_confirmed)
-    assert drive_decision(sample, 1.4, 0)[0] == {"a", "reverse"}
+    assert drive_decision(sample, 1.8, 0)[0] == {"a", "reverse"}
     scene.objects.append(Detection("car", .9, (65, 85, 10, 10), 8))
-    assert tick(1.5).reason == "recovery_stop"
+    assert tick(1.9).reason == "recovery_stop"
+
+
+@pytest.mark.parametrize("offset", [.55, .80])
+@pytest.mark.parametrize("mode", ["drive", "join_road"])
+def test_curve_returns_inside_paved_edge(config, offset, mode):
+    mask = np.zeros((120, 200), np.uint8)
+    mask[:, 20:114] = 1
+    scene = Scene(mask, mask*0, Lane((160, 45), offset, .8), [], "CPU", 1)
+    hud = replace(ROAD, nav=Navigation(.60, has_route_line=True))
+    motion = TaxiPlanner(config).decide(scene, hud, Intent(mode), 15, 0)
+    assert motion.steer < 0 and 0 < motion.target <= config["driving"]["yard_speed"]
+    mask[:] = 0
+    assert TaxiPlanner(config).decide(scene, hud, Intent(mode), 15, .1).target == 0
+
+
+def test_recovery_holds_through_forward_mask_loss_and_limits_attempts(config):
+    mask = np.ones((100, 200), np.uint8)
+    scene = Scene(mask, mask*0, Lane((150, 42), .65, .5), [], "CPU", 1, visual_motion=3.)
+    planner = TaxiPlanner(config)
+    def tick(t, gas=False):
+        return planner.decide(scene, ROAD, Intent("join_road"), 1, t, throttle_applied=gas)
+    tick(0, True)
+    tick(.8, True)
+    mask[:60] = 0  # Forward view lost after the last launch pulse.
+    assert tick(1.3).target == 0
+    for start in [1.7, 4.7, 7.7]:
+        reverse = tick(start)
+        assert reverse.reason == "stuck_reverse" and reverse.steer < 0
+        assert reverse.reverse_until == pytest.approx(start+1.2)
+        assert tick(start+1.1).reason == "stuck_reverse"
+        assert tick(start+1.3).reason == "recovery_stop"
+    assert tick(10.7).reason == "stuck_unrecoverable"

@@ -510,3 +510,29 @@ def test_0351_wall_approach_steers_back_to_asphalt():
             assert scene.lane.lane_offset < 0 and motion.steer < 0 and motion.target > 0
     finally:
         capture.release()
+
+
+def test_0408_curve_returns_left_before_loss_of_pavement():
+    import cv2
+    from src.ai_perception import Perception
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 04.08.27.30.DVR.mp4"
+    if not path.is_file():
+        pytest.skip("Optional 04:08 junction DVR unavailable")
+    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    capture = cv2.VideoCapture(str(path))
+    planner = TaxiPlanner(load_config())
+    try:
+        for t in (20, 21):
+            capture.set(cv2.CAP_PROP_POS_MSEC, 1000*t)
+            ok, frame = capture.read()
+            assert ok
+            scene = ai.analyze(frame)
+            assert scene.lane.lane_offset > .7
+            hud = replace(HUD_ROUTE, nav=Navigation(.6, has_route_line=True))
+            m = planner.decide(scene, hud, Intent("drive"), 14, t)
+            if t == 20:
+                assert m.steer < 0 and 0 < m.target <= 16
+            else:
+                assert m.target == 0
+    finally:
+        capture.release()

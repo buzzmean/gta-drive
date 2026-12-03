@@ -150,7 +150,7 @@ def main(argv=None):
                                             find_pumps=mission.state == State.REFUEL or preview,
                                             find_dialog=mission.state == State.TAKE_ORDER)
                 hud_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
-                instruments = vitals.update(raw_hud, hud_time)
+                instruments = vitals.update(raw_hud, hud_time, service=mission.vital_service)
             track_route = route is not None and (preview or control.active)
             match = route.update(crop(frame, roi), reading) if track_route else None
             if preview:

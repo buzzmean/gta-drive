@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .corridor import Corridor, evaluate, forward_candidate, visible_road_rows
+from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, visible_road_rows
 from .control import STEER_DEAD_ZONE
 
 
@@ -82,8 +82,10 @@ class TaxiPlanner:
         self.pulses = 0
         self.reverse_until = 0.
         self.reverse_steer = 0.
-        self.reversed_since_progress = False
-        self.progress_unobserved = False
+        self.reverse_attempts = 0
+        self.last_throttle = None
+        self.road_side = 0
+        self.reassess_at = None
         self.diagnostics = {}
 
     def road_steering(self, scene, gps, branch):
@@ -158,8 +160,11 @@ class TaxiPlanner:
         def stop(reason, state=Corridor.UNKNOWN):
             self.reverse_until = 0.
             self.choice = self.pending = None
-            self.confirmations = self.pulses = 0
-            self.stall_since = self.progress_since = None
+            self.confirmations = 0
+            self.progress_since = None
+            if reason not in ("no_confirmed_exit", "pedestrian", "close_obstacle"):
+                self.last_throttle = self.stall_since = None
+                self.pulses = 0
             self.diagnostics.update(state=state, reason=reason)
             return Motion(reason=reason)
 
@@ -172,13 +177,6 @@ class TaxiPlanner:
             return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
         if red:
             return stop("red_light", Corridor.BLOCKED)
-        if any(c.reason == "person" for c in candidates):
-            return stop("pedestrian", Corridor.BLOCKED)
-        if any(o.name != "traffic light" and o.distance <= self.d["stop_distance_m"]
-               and o.box[0] < .65*scene.drivable_area.shape[1]
-               and o.box[0]+o.box[2] > .35*scene.drivable_area.shape[1] for o in scene.objects):
-            return stop("close_obstacle", Corridor.BLOCKED)
-
         nav = hud.nav
         desired = 0.
         if intent.motion == "uturn":
@@ -201,45 +199,85 @@ class TaxiPlanner:
                 self.progress_since = now
             elif now-self.progress_since >= 2.:
                 self.failed.clear()
-                self.reversed_since_progress = False
+                self.reverse_attempts = 0
+                self.reassess_at = None
         else:
             self.progress_since = None
         following = intent.motion in ("drive", "join_road")
         lane = scene.lane
         offset = lane.lane_offset if lane else 0.
+        edge = following and lane is not None and abs(offset) > self.d["edge_return_offset"]
+        return_side = -int(np.sign(offset)) if edge else 0
+        if following and lane and abs(offset) > .08:
+            self.road_side = return_side or int(np.sign(offset))
         can_reverse = recovery_enabled and following and not speed_estimated
         if now < self.reverse_until:
-            reverse = self.recovery_reverse(scene, speed, self.reverse_steer, self.reverse_until) if can_reverse else None
-            return reverse or stop("recovery_stop")
-        if self.reverse_until:
+            reverse = self.recovery_reverse(scene, speed, self.reverse_steer, self.reverse_until) if recovery_enabled and following else None
+            if reverse:
+                return reverse
+            self.reassess_at = now+self.d["stuck_seconds"]
             return stop("recovery_stop")
-        if self.progress_unobserved:
-            return stop("progress_unobserved")
-        if self.choice is not None and self.choice in available and recovery_enabled:
-            if speed < 3 and (moving is None or moving < 1) and not speed_estimated:
-                if throttle_applied:
-                    if self.stall_since is None:
-                        self.stall_since = now
-                    self.pulses += 1
-                if self.pulses >= 2 and now-self.stall_since > self.d["stuck_seconds"]:
-                    if moving is None:
-                        self.progress_unobserved = True
-                        return stop("progress_unobserved")
-                    self.failed.add(self.choice)
-                    self.diagnostics["failed"] = sorted(self.failed)
-                    if can_reverse and abs(offset) > .15 and int(np.sign(offset)) in available and not self.reversed_since_progress:
-                        steer = float(np.sign(offset))*.75
-                        until = now+self.d["reverse_seconds"]
-                        reverse = self.recovery_reverse(scene, speed, steer, until)
-                        if reverse:
-                            self.reversed_since_progress = True
-                            self.reverse_until, self.reverse_steer = until, steer
-                            return reverse
-                    return stop("no_progress")
-            elif not speed_estimated:
-                self.stall_since = None
-                self.pulses = 0
-        if following and lane and abs(offset) > .15:
+        if self.reverse_until:
+            self.reassess_at = now+self.d["stuck_seconds"]
+            return stop("recovery_stop")
+
+        # Accumulate actual throttle pulses across short perception or PWM gaps.
+        # Scene motion from foliage and camera shake is not vehicle progress.
+        if not can_reverse or speed > 2:
+            self.last_throttle = self.stall_since = None
+            self.pulses = 0
+        elif throttle_applied:
+            if self.last_throttle is None or now-self.last_throttle > self.d["stuck_seconds"]:
+                self.stall_since, self.pulses = now, 0
+            self.last_throttle = now
+            self.pulses += 1
+        stalled = (can_reverse and speed <= 2 and self.stall_since is not None and self.pulses >= 2
+                   and now-self.stall_since >= self.d["stuck_seconds"]
+                   and now-self.last_throttle <= self.d["stuck_seconds"])
+        front_blocked = any(c.reason == "person" for c in candidates)
+        close_object = any(o.name != "traffic light" and o.distance <= self.d["stop_distance_m"]
+                           and o.box[0] < .65*scene.drivable_area.shape[1]
+                           and o.box[0]+o.box[2] > .35*scene.drivable_area.shape[1] for o in scene.objects)
+        retry = (self.reassess_at is not None and now >= self.reassess_at and speed <= 2
+                 and (not available or front_blocked or close_object) and can_reverse)
+        if stalled or retry:
+            if self.reverse_attempts >= self.d["max_reverse_attempts"]:
+                return stop("stuck_unrecoverable")
+            if self.road_side:
+                steer = self.road_side*.75
+                until = now+self.d["reverse_seconds"]
+                reverse = self.recovery_reverse(scene, speed, steer, until)
+                if reverse:
+                    self.reverse_attempts += 1
+                    self.last_throttle = self.stall_since = self.reassess_at = None
+                    self.pulses = 0
+                    self.reverse_until, self.reverse_steer = until, steer
+                    return reverse
+            if self.choice is not None:
+                self.failed.add(self.choice)
+            self.last_throttle = self.stall_since = None
+            self.pulses = 0
+            if retry:
+                return stop("stuck_unrecoverable")
+            return stop("no_progress")
+        if front_blocked:
+            return stop("pedestrian", Corridor.BLOCKED)
+        if close_object:
+            return stop("close_obstacle", Corridor.BLOCKED)
+
+        short_return = False
+        if edge:
+            available.intersection_update({0, return_side})
+            available.discard(return_side)
+            if candidates[1 if return_side < 0 else 2].state != Corridor.BLOCKED:
+                if curved_pavement(scene, return_side):
+                    available.add(return_side)
+                elif curved_pavement(scene, return_side, reach=.45):
+                    short_return = True
+                    available.add(return_side)
+            if 0 in available and not curved_pavement(scene, 0, reach=.45):
+                available.discard(0)
+        elif following and lane and abs(offset) > .15:
             available.discard(-int(np.sign(offset)))
         confirmed_failed = bool(available & self.failed)
         available -= self.failed
@@ -263,8 +301,6 @@ class TaxiPlanner:
             if self.pending != preferred:
                 self.pending = preferred
                 self.confirmations = 0
-                self.pulses = 0
-                self.stall_since = None
             self.choice = None
             self.confirmations += 1
             if self.auto_align and self.confirmations < 3:
@@ -303,6 +339,20 @@ class TaxiPlanner:
         if (following and direction and lane and direction*offset > 0 and not fork
                 and candidates[0].state != Corridor.BLOCKED):
             steer = float(np.clip(self.road_steering(scene, 0., False), -.55, .55))
+        if edge:
+            limit = .18 if short_return else .55
+            blend = min(1., (abs(offset)-self.d["edge_return_offset"])/.10)
+            steer = float(np.clip(-offset*self.d["offset_weight"]*blend, -limit, limit)) if return_side in available else 0.
+            target = min(target, 10 if short_return else self.d["yard_speed"])
+        elif following and abs(steer) > .15 and not curved_pavement(scene, int(np.sign(steer))):
+            # A centered clear strip permits going straight, not turning through an edge.
+            if 0 not in available:
+                return stop("no_confirmed_exit")
+            steer = 0.
+            target = min(target, self.d["yard_speed"])
+        if following and lane and not edge and offset*steer > 0:
+            # Taper outward input to zero before entering the edge-return band.
+            steer *= min(1., (self.d["edge_return_offset"]-abs(offset))/.05)
         if not nav.has_route_line:
             target = min(target, self.d["yard_speed"])
         if nav.near_checkpoint:

@@ -52,7 +52,7 @@ def replay(path, times=None, *, config=None):
             model_time = monotonic()
             hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t,
                                find_dialog=mission.state == State.TAKE_ORDER)
-            hud = vitals.update(hud, t)
+            hud = vitals.update(hud, t, service=mission.vital_service)
             eligible = eligibility.decide(scene, hud, Intent("join_road"), speed, t)
             event = None
             if receipts and mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF, State.DRIVE_TO_PICKUP):

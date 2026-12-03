@@ -157,6 +157,7 @@ def drive_decision(sample, now, epoch, analog=False):
 class Control(AbstractContextManager):
     gamepad = None
     window = progress = pause_reason = None
+    ever_active = False
 
     def __init__(self, report, *, prefer_gamepad=False, window=None, progress=None):
         from .game_input import open_gamepad
@@ -284,8 +285,12 @@ class Control(AbstractContextManager):
                 self.progress.observe(now, order, stage, moving, bits)
 
     def press(self, key):
-        if key == self.keyboard.Key.f10:
+        if key in (self.keyboard.Key.f9, self.keyboard.Key.f10):
             with self.lock:
+                # Alt+F9 starts DVR before the first Pause; once a run has
+                # started the same chord stops both recording and driving.
+                if key == self.keyboard.Key.f9 and not (self.active or self.ever_active):
+                    return
                 if not self.emergency:
                     self.emergency = True
                     self.active = False
@@ -302,6 +307,8 @@ class Control(AbstractContextManager):
                         return
                     self.pause_reason = None
                     self.active = not self.active
+                    if self.active:
+                        self.ever_active = True
                     self.epoch = monotonic()
                     if self.active and self.progress:
                         self.progress.reset(self.epoch)

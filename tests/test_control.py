@@ -34,6 +34,26 @@ def test_pause_break_toggles_but_gta_screenshot_key_does_not():
     assert not control.active
 
 
+def test_alt_f9_is_ignored_before_start_and_stops_after_pausing():
+    control = Control.__new__(Control)
+    control.lock, control.keyboard = Lock(), Mock()
+    control.window, control.progress = None, None
+    control.active, control.emergency = False, False
+    control.apply = Mock()
+    control.brake_allowed = Mock(return_value=False)
+    control.press(control.keyboard.Key.alt_l)
+    control.press(control.keyboard.Key.f9)
+    assert not control.emergency
+    control.apply.assert_not_called()
+    control.release(control.keyboard.Key.pause)
+    control.release(control.keyboard.Key.pause)
+    assert not control.active and control.ever_active
+    control.press(control.keyboard.Key.alt_l)
+    control.press(control.keyboard.Key.f9)
+    assert control.emergency and not control.active
+    control.apply.assert_called_with(set())
+
+
 def test_camera_worker_stops_microsteps_on_fresh_visual_confirmation(monkeypatch):
     from time import monotonic
     from src.config import load_config
@@ -188,7 +208,8 @@ def test_launch_requires_clear_path_and_finish_stays_stopped():
     assert decide(0) == (set(), "obstacle_stop")
 
 
-def test_emergency_waits_for_confirmed_zero(monkeypatch):
+@pytest.mark.parametrize("stop_key", ["f9", "f10"])
+def test_emergency_waits_for_confirmed_zero(monkeypatch, stop_key):
     control = Control.__new__(Control)
     control.lock, control.done = Lock(), Event()
     control.device, control.keyboard = Mock(), Mock()
@@ -198,7 +219,7 @@ def test_emergency_waits_for_confirmed_zero(monkeypatch):
     monkeypatch.setattr("src.control.monotonic", lambda: 10.)
     control.brake_guard, control.brake_reading = BrakeGuard(), None
     control.observe_speed(10, 9.99)
-    control.press(control.keyboard.Key.f10)
+    control.press(getattr(control.keyboard.Key, stop_key))
     assert control.emergency and not control.active and control.held == {"s"}
     ticks = 0
     def tick(delay):

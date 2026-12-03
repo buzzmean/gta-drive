@@ -271,6 +271,8 @@ class Scene:
     observed_body: tuple | None = None
     view_roof: float | None = None
     camera_axis_source: str = "body"
+    camera_box_corrected: bool = False
+    forward_access_road: np.ndarray | None = None
 
     @property
     def camera_misaligned(self):
@@ -365,14 +367,29 @@ class Perception:
             hsv = cv2.cvtColor(cv2.resize(patch, (32, 16)), cv2.COLOR_BGR2HSV)
             grass = cv2.inRange(hsv, (25, 45, 28), (85, 255, 220))
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
+        axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
                                    self.require_taillights, warm=self.allow_rear_tracking) if self.auto_align else None
+        box_corrected=False
+        roof_geometry=delivery_roof(frame) if self.auto_align else None
+        if (issue=="oblique_ego_view" and self.allow_rear_tracking and self.rear_orientation_verified
+                and ego_box is not None and axis is not None and abs(axis)<=.015
+                and roof_geometry is not None and abs(roof_geometry[0])<=self.axial_tolerance):
+            x1,y1,x2,y2=ego_box
+            roof_y=round(roof_geometry[1]*h)
+            if x1<(.5+roof_geometry[0])*w<x2 and 0<y1-roof_y<=.04*h:
+                # YOLO can clip the roof and turn a normal rear box into >2:1.
+                # Expand CAMERA geometry only; objects keep their original boxes.
+                corrected=third_person_issue(road,(x1,roof_y,x2,y2),self.ego_mask,frame,
+                                             self.require_taillights,warm=self.allow_rear_tracking)
+                if corrected in (None,"rear_lights_unconfirmed"):
+                    issue=corrected
+                    box_corrected=True
         # Positive front evidence vetoes orientation memory for this vehicle profile.
         if (self.auto_align and self.axial_profile == "dark_body"
                 and issue in (None, "rear_lights_unconfirmed") and orange_front_hood(frame)):
             issue = "front_ego_view"
         rear_confirmed = bool(self.auto_align and self.require_taillights and issue is None)
-        axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
         axis_source="body"
         if not self.allow_rear_tracking:
             self.rear_landmark_reference=None
@@ -484,6 +501,7 @@ class Perception:
             self.previous_lane_stamp = now
         scene.observed_body = observed_body
         scene.camera_axis_source = axis_source
+        scene.camera_box_corrected = box_corrected
         scene.camera_raw_issue = raw_issue
         scene.camera_axis_error = axis
         scene.refined_road_ratio = refined_ratio
@@ -506,6 +524,12 @@ class Perception:
                 if scene.view_roof is not None and .38<=scene.view_roof<=.52:
                     scene.access_ego_mask=(self.ego_mask[0],scene.view_roof,self.ego_mask[2],self.ego_mask[3])
                 scene.access_road = appearance_supported_pavement(frame, road, scene.access_ego_mask)
+            elif (front.size and front.mean()<.30 and self.allow_rear_tracking
+                  and scene.view_roof is not None and .38<=scene.view_roof<=.52):
+                # Retain this alternative for the planner. A side-model path
+                # must not suppress forward evidence on an acquired straight.
+                access_mask=(self.ego_mask[0],scene.view_roof,self.ego_mask[2],self.ego_mask[3])
+                scene.forward_access_road=appearance_supported_pavement(frame,road,access_mask)
         return scene
 
 

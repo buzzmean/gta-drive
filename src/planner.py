@@ -1,9 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
 
-from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate, junction_side_candidate, connected_forward_access
+from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate, junction_side_candidate, connected_forward_access, short_forward_ground
 from .control import STEER_DEAD_ZONE
 
 
@@ -98,6 +98,7 @@ class TaxiPlanner:
         self.choice = self.pending = None
         self.confirmations = 0
         self.access_frames = 0
+        self.center_acquired = False
         self.failed = set()
         self.stall_since = self.progress_since = None
         self.pulses = 0
@@ -234,6 +235,7 @@ class TaxiPlanner:
             x, y, width, height = obj.box
             if x < w*right and x+width > w*left and y+height >= h*top:
                 return None
+        self.center_acquired = False
         self.diagnostics.update(reason="stuck_reverse", selected=int(np.sign(steer)))
         return Motion(steer=steer, reason="stuck_reverse", reverse_until=until, rear_confirmed=rear_confirmed, stall_recovery=stalled)
 
@@ -248,10 +250,17 @@ class TaxiPlanner:
             self.demand_since = None
             self.pending, self.confirmations = None, 0
             self.access_frames = 0
+            self.center_acquired = False
             self.junction_pending = None
             self.junction_frames = 0
             self.unknown_exit_since = None
         self.last_decision = now
+        forward_refinement=False
+        nav=hud.nav
+        if (self.center_acquired and scene.forward_access_road is not None and nav.has_route_line
+                and nav.curvature<.15 and (nav.gps_angle is None or abs(nav.gps_angle)<.25)):
+            scene=replace(scene,access_road=scene.forward_access_road)
+            forward_refinement=True
         candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
                       for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
@@ -261,7 +270,8 @@ class TaxiPlanner:
             available.intersection_update({0})
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
                                 failed=sorted(self.failed), reason="pending",
-                                recovery_attempts=self.reverse_attempts, forward_progress_m=self.forward_progress_m)
+                                recovery_attempts=self.reverse_attempts, forward_progress_m=self.forward_progress_m,
+                                forward_refinement=forward_refinement)
         def stop(reason, state=Corridor.UNKNOWN):
             self.demand_since = None
             if reason != "no_confirmed_exit":
@@ -283,11 +293,13 @@ class TaxiPlanner:
             return stop(intent.motion)
         if scene.camera_misaligned and intent.motion != "stop":
             return stop("camera_misaligned")
+        if intent.motion == "stop":
+            self.center_acquired = False
         if intent.motion == "stop" or speed is None:
             return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
         if red:
             return stop("red_light", Corridor.BLOCKED)
-        if appearance_access and self.access_frames < 3:
+        if appearance_access and self.access_frames < 3 and not self.center_acquired:
             return stop("confirming_exit")
         nav = hud.nav
         if junction_ahead(scene):
@@ -317,7 +329,7 @@ class TaxiPlanner:
         # stops and OCR dropouts. Only sustained observed travel clears it.
         moving = scene.visual_motion
         if (not speed_estimated and speed >= 3 and previous_reason in
-                ("navigate", "pass", "join_road", "appearance_supported_access", "junction_turn")):
+                ("navigate", "pass", "join_road", "appearance_supported_access", "short_horizon_follow", "junction_turn")):
             self.had_forward_motion = True
         if previous_reason in ("stuck_reverse", "uturn_reverse"):
             self.forward_progress_allowed = False
@@ -329,7 +341,7 @@ class TaxiPlanner:
             distance = (speed+previous_speed)*.5/3.6*elapsed
             if previous_reason in ("stuck_reverse", "uturn_reverse"):
                 self.forward_progress_m = max(0., self.forward_progress_m-distance)
-            elif self.forward_progress_allowed and previous_reason in ("navigate", "pass", "join_road", "appearance_supported_access", "exit_forward", "junction_turn"):
+            elif self.forward_progress_allowed and previous_reason in ("navigate", "pass", "join_road", "appearance_supported_access", "short_horizon_follow", "exit_forward", "junction_turn"):
                 self.forward_progress_m += distance
         if not self.exhausted and self.forward_progress_m >= self.d["recovery_progress_m"]:
             self.failed.clear()
@@ -465,6 +477,15 @@ class TaxiPlanner:
                                     junction_frames=self.junction_frames)
             return junction
 
+        if (self.center_acquired and following and not self.strict_corridor
+                and nav.has_route_line and nav.curvature<.15
+                and (nav.gps_angle is None or abs(nav.gps_angle)<.25)
+                and candidates[0].state!=Corridor.BLOCKED and short_forward_ground(scene)):
+            self.demand_since=None  # No collision inferred from a perception stop.
+            self.diagnostics.update(state="CONFIRMED",reason="short_horizon_follow",selected=0)
+            self.choice=0
+            return Motion(min(6.,self.d["max_speed"]),0.,"short_horizon_follow",True)
+
         short_return = False
         if edge:
             if mode == "join_road":
@@ -536,7 +557,8 @@ class TaxiPlanner:
                 self.confirmations = 0
             self.choice = None
             self.confirmations += 1
-            if (self.strict_corridor or parking_access) and self.confirmations < 3:
+            if ((self.strict_corridor or parking_access) and self.confirmations < 3
+                    and not (preferred==0 and self.center_acquired and not self.strict_corridor)):
                 self.diagnostics["reason"] = "confirming_exit"
                 return Motion(reason="confirming_exit")
             self.choice = preferred
@@ -633,4 +655,8 @@ class TaxiPlanner:
         self.diagnostics.update(state="CONFIRMED", reason=reason, selected=direction)
         if hud.destination and hud.destination.metres is not None and hud.destination.metres <= 10:
             target = min(target, 10.)
+        # A gentle side tube along the SAME straight is not a new road.
+        same_road=(following and not fork and nav.has_route_line and nav.curvature<.15
+                   and (nav.gps_angle is None or abs(nav.gps_angle)<.25))
+        self.center_acquired = direction==0 or (self.center_acquired and same_road)
         return Motion(target, steer, reason, True)

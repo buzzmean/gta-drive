@@ -1,6 +1,8 @@
 """Short image-space paths. All dimensions are fractions of the front-camera image."""
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -748,18 +750,47 @@ def rear_landmarks(frame):
     return tuple(float(v) for v in pose), sign[0], sign[1]
 
 
+@lru_cache(maxsize=1)
+def roof_template():
+    return cv2.imread(str(Path(__file__).with_name("assets")/"delivery"/"roof_sign.png"),0)
+
+
+def matched_roof(frame):
+    # Normalized contrast survives exhaust/exposure changes that move black
+    # pixels above V=55. Matching the sign does not establish front/back.
+    image=cv2.cvtColor(cv2.resize(frame,(960,540),interpolation=cv2.INTER_AREA),cv2.COLOR_BGR2GRAY)
+    region=image[190:290,360:600]
+    template=roof_template()
+    if template is None:
+        return None
+    best=None
+    for scale in (.85,1.,1.15,1.30):
+        sample=cv2.resize(template,None,fx=scale,fy=scale,interpolation=cv2.INTER_LINEAR)
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(region,sample,cv2.TM_CCOEFF_NORMED))
+        if best is None or score>best[0]:
+            best=(score,(360+x+sample.shape[1]/2)/960-.5,(190+y+2*scale)/540)
+    return (float(best[1]),float(best[2])) if best[0]>=.85 and abs(best[1])<=.06 else None
+
+
 def delivery_roof(frame):
     """Measure the bounded roof sign; this alone NEVER confirms orientation."""
+    matched=matched_roof(frame)
+    if matched is not None:
+        return matched
     image=cv2.resize(frame,(480,270),interpolation=cv2.INTER_AREA)
     value=cv2.cvtColor(image,cv2.COLOR_BGR2HSV)[:,:,2]
     dark=(value<55).astype(np.uint8)
     dark[:95]=dark[155:]=0
     dark[:,:160]=dark[:,330:]=0
     signs=[]
-    for x,y,ww,hh,area in cv2.connectedComponentsWithStats(dark)[2][1:]:
+    _,labels,stats,_=cv2.connectedComponentsWithStats(dark)
+    for label,(x,y,ww,hh,area) in enumerate(stats[1:],1):
         if (160<x<x+ww<330 and 95<y<y+hh<155 and 25<ww<100 and 4<hh<25
                 and 2<ww/hh<6 and area>.5*ww*hh and abs(x+ww/2-240)<29):
-            signs.append((x,y,ww,hh))
+            dense=(labels[y:y+hh,x:x+ww]==label).sum(axis=1)>=.6*ww
+            starts=[i for i in range(max(0,len(dense)-2)) if dense[i:i+3].all()]
+            if starts:
+                signs.append((x,y+starts[0],ww,hh-starts[0]))
     if not signs:
         return None
     x,y,ww,hh=min(signs,key=lambda box:abs(box[0]+box[2]/2-240))
@@ -806,3 +837,23 @@ def connected_forward_access(scene):
             x=int(parents[j][x])
         return tuple(reversed(path))
     return None
+
+
+def short_forward_ground(scene):
+    """Short near-ground witness at a crest, not a long clear-road claim."""
+    if (scene.camera_issue or scene.view_roof is None or not .38<=scene.view_roof<=.52
+            or scene.camera_mode!="third_person"):
+        return False
+    road=scene.drivable_area
+    if scene.access_road is not None:
+        road=np.maximum(road,scene.access_road)
+    h,w=road.shape
+    roof=scene.view_roof
+    ahead=road[int((roof-.012)*h):int((roof-.004)*h),int(.46*w):int(.54*w)]
+    if not ahead.size or np.any(ahead.mean(axis=1)<.80):
+        return False
+    for lo,hi in ((.28,.36),(.66,.74)):
+        side=road[int((roof+.04)*h):int((roof+.17)*h),int(lo*w):int(hi*w)]
+        if not side.size or np.any(side.mean(axis=1)<.65):
+            return False
+    return True

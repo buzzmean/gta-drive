@@ -199,7 +199,7 @@ def main(argv=None):
             if taxi and control is not None and control.active:
                 camera_history.append((frame.copy(),dict(frame_id=frame_id,captured_s=captured,
                     camera_issue=scene.camera_issue,camera_raw_issue=scene.camera_raw_issue,
-                    camera_axis_error=scene.camera_axis_error, camera_axis_source=scene.camera_axis_source, view_roof=scene.view_roof,rear_lamps_confirmed=scene.rear_lamps_confirmed,
+                    camera_axis_error=scene.camera_axis_error, camera_axis_source=scene.camera_axis_source, camera_box_corrected=scene.camera_box_corrected, view_roof=scene.view_roof,rear_lamps_confirmed=scene.rear_lamps_confirmed,
                     camera_body_aspect=scene.camera_body_aspect,
                     rear_view_tracked=scene.rear_view_tracked,rear_tracking_inliers=scene.rear_tracking_inliers,
                     rear_orientation_held=scene.rear_orientation_held, lane_geometry_held=scene.lane_geometry_held,
@@ -453,7 +453,7 @@ def main(argv=None):
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
-                           camera_axis_error=scene.camera_axis_error, camera_axis_source=scene.camera_axis_source, view_roof=scene.view_roof,
+                           camera_axis_error=scene.camera_axis_error, camera_axis_source=scene.camera_axis_source, camera_box_corrected=scene.camera_box_corrected, view_roof=scene.view_roof,
                            camera_body_aspect=scene.camera_body_aspect, camera_pitch_attempts=mission.camera_pitch_attempts,
                            camera_pitch_active=mission.camera_pitch_active,
                            route_path=instruments.nav.route_path[::max(1,len(instruments.nav.route_path)//16)],

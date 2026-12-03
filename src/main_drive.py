@@ -1,4 +1,5 @@
 from dataclasses import replace
+from .hud_perception import chat_input_visible, vehicle_hud_visible
 if __name__ == "__main__":
     from .run_console import run_logged
 
@@ -138,6 +139,8 @@ def main(argv=None):
                 previous_view = view
             hud.roi = args.speed_roi or pixels(cfg["speed_roi"], frame.shape)
             reading = hud.read(frame)
+            if taxi and not vehicle_hud_visible(frame):
+                reading = None
             speed = speeds.update(reading, captured)
             if speeds.last_valid != captured:
                 reading = None
@@ -200,6 +203,7 @@ def main(argv=None):
                 if cv2.waitKey(1) & 255 in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                     break
             elif taxi:
+                worker.observe_chat(chat_input_visible(frame), captured)
                 turning = pending is not None and pending[0] in MOUSE_TURNS
                 completed = worker.poll()
                 if completed is not None:

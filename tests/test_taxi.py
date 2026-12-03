@@ -225,7 +225,7 @@ def test_hud_and_minimap_pixels(config):
     hud = HUDPerception(cfg).read(image, [], vehicle_hud=True)
     assert hud.health == .5 and hud.fuel == .25
     without_speed = HUDPerception(cfg).read(image, [], vehicle_hud=False)
-    assert (without_speed.health, without_speed.fuel) == (.5, .25)
+    assert (without_speed.health, without_speed.fuel) == (None, None)
     assert abs(hud.nav.gps_angle) < .03 and hud.nav.curvature > 0
     assert hud.nav.near_checkpoint and not hud.nav.arrived_at_checkpoint
     blank = HUDPerception(cfg).read(image*0, [], vehicle_hud=False)
@@ -624,6 +624,7 @@ def test_macro_scan_codes_coordinate_origin_and_cancellation(config):
 
 def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_path):
     from src import main_drive as drive
+    monkeypatch.setattr(drive, "vehicle_hud_visible", lambda frame: True)
     from contextlib import nullcontext
     from types import SimpleNamespace
     frame = np.zeros((200,400,3), np.uint8)
@@ -797,6 +798,7 @@ def test_chat_wire_packets_ignore_layout(config, monkeypatch):
 @pytest.mark.parametrize("focused", [True, False])
 def test_interrupted_chat_esc_cleanup(config, monkeypatch, focused):
     chat = GameActions(lambda: True, config)
+    chat.chat_visible = lambda: True
     monkeypatch.setattr(chat, "_send", lambda event: None)
     cleanup = Mock()
     monkeypatch.setattr(chat.menu_keyboard, "send", cleanup)
@@ -813,6 +815,44 @@ def test_interrupted_chat_esc_cleanup(config, monkeypatch, focused):
         chat.close_owned_chat()
     assert cleanup.call_args_list == [call("esc", True), call("esc", False)]
     assert not chat.chat_open.is_set()
+
+
+def test_stale_chat_ownership_cannot_open_pause_menu(config, monkeypatch):
+    chat = GameActions(lambda: True, config)
+    chat.chat_open.set()
+    send = Mock()
+    monkeypatch.setattr(chat.menu_keyboard, "send", send)
+    chat.close_owned_chat()
+    send.assert_not_called()
+    chat.chat_visible = lambda: True
+    chat.cleanup_allowed = lambda: False
+    chat.close_owned_chat()
+    send.assert_not_called()
+
+
+def test_visible_chat_lease_expires_before_cleanup(monkeypatch, config):
+    from src.game_input import InputWorker
+    worker = InputWorker(Mock(), config)
+    try:
+        worker.chat_open.set()
+        worker.observe_chat(False, 10.)
+        assert not worker.chat_open.is_set()
+        worker.observe_chat(True, 11.)
+        assert worker.chat_visible_until == 11.25
+        worker.observe_chat(False, 11.1)
+        assert worker.chat_visible_until == 0
+    finally:
+        worker.close()
+
+
+def test_game_ui_chat_and_speedometer_anchors():
+    from src.hud_perception import chat_input_visible, vehicle_hud_visible, hud_template
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    assert not chat_input_visible(frame) and not vehicle_hud_visible(frame)
+    template = hud_template("chat_controls.png")
+    frame[256:299, 880:923] = cv2.cvtColor(template, cv2.COLOR_GRAY2BGR)
+    assert chat_input_visible(frame)
+    assert not vehicle_hud_visible(frame)
 
 
 def test_full_delivery_using_minimap_without_receipts(config):

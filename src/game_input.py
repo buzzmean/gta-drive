@@ -59,6 +59,7 @@ class GameActions:
         self.menu_keyboard = ScanKeyboard()
         self.chat_open = Event()
         self.cleanup_allowed = allowed
+        self.chat_visible = lambda: False
 
     def _check(self):
         if not self.allowed():
@@ -108,7 +109,7 @@ class GameActions:
             self.close_owned_chat()
 
     def close_owned_chat(self):
-        if self.chat_open.is_set() and self.cleanup_allowed():
+        if self.chat_open.is_set() and self.cleanup_allowed() and self.chat_visible():
             self.menu_keyboard.send("esc", True)
             try:
                 sleep(self.cfg["timing"]["key_hold"])
@@ -219,6 +220,12 @@ class InputWorker:
         self.chat_open = Event()
         self.pending = None
         self.valid_until = 0.
+        self.chat_visible_until = 0.
+
+    def observe_chat(self, visible, captured):
+        self.chat_visible_until = captured + .25 if visible else 0.
+        if self.pending is None and not visible:
+            self.chat_open.clear()
 
     def start(self, action, frame, origin, epoch):
         if self.pending is not None:
@@ -237,7 +244,8 @@ class InputWorker:
                     raise ActionCancelled()
                 actions = GameActions(allowed, self.config)
                 actions.chat_open = self.chat_open
-                actions.cleanup_allowed = lambda: self.control.window is None or self.control.window.focused()
+                actions.cleanup_allowed = allowed
+                actions.chat_visible = lambda: monotonic() <= self.chat_visible_until
                 if self.chat_open.is_set():
                     actions.close_owned_chat()
                     if self.chat_open.is_set():

@@ -11,6 +11,7 @@ from .ai_perception import Perception
 from .config import load_config, pixels
 from .control import Sample, drive_decision
 from .hud_perception import HUDPerception, VitalFilter
+from .hud_perception import vehicle_hud_visible
 from .delivery_landmarks import DeliveryLandmarks
 from .order_receipt import ScreenReceipts
 from .planner import TaxiPlanner, red_signal
@@ -50,7 +51,8 @@ def replay(path, times=None, *, config=None):
                 raise ValueError(f"Missing video frame {frame_id}")
             captured = monotonic()
             meter.roi = pixels(cfg["speed_roi"], frame.shape)
-            speed = speeds.update(meter.read(frame), t)
+            reading = meter.read(frame)
+            speed = speeds.update(reading if vehicle_hud_visible(frame) else None, t)
             scene = ai.analyze(frame)
             model_time = monotonic()
             hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t,

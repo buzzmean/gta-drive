@@ -1,4 +1,6 @@
 from collections import deque
+from functools import lru_cache
+from pathlib import Path
 from dataclasses import dataclass, replace
 from statistics import median
 from math import atan2, pi
@@ -10,6 +12,27 @@ from .delivery_hud import Destination
 from .delivery_landmarks import FootView
 from .config import pixels
 from .capture import crop
+
+
+@lru_cache(maxsize=2)
+def hud_template(name):
+    return cv2.imread(str(Path(__file__).with_name('assets') / 'delivery' / name), 0)
+
+
+def chat_input_visible(frame):
+    h, w = frame.shape[:2]
+    region = frame[:round(h*.38), :round(w*.55)]
+    gray = cv2.cvtColor(cv2.resize(region, (1056, 410)), cv2.COLOR_BGR2GRAY)
+    score = cv2.matchTemplate(gray, hud_template('chat_controls.png'), cv2.TM_CCOEFF_NORMED).max()
+    return bool(score >= .85)
+
+
+def vehicle_hud_visible(frame):
+    h, w = frame.shape[:2]
+    region = frame[round(h*.898):round(h*.925), round(w*.902):round(w*.935)]
+    gray = cv2.cvtColor(cv2.resize(region, (64, 30)), cv2.COLOR_BGR2GRAY)
+    score = cv2.matchTemplate(gray, hud_template('speed_unit.png'), cv2.TM_CCOEFF_NORMED).max()
+    return bool(score >= .65)
 
 
 def color_mask(image, bounds):
@@ -325,9 +348,12 @@ class HUDPerception:
         minimap = crop(frame, pixels(self.config["minimap_roi"], frame.shape))
         hp, fuel = read_bar("health"), read_bar("fuel")
         if not vehicle_hud:
-            # Positive arc evidence survives a missed digit. A missing arc alone
-            # cannot establish a zero reading without a confirmed vehicle HUD.
-            hp, fuel = hp or None, fuel or None
+            # A missed digit is acceptable only while the speedometer's static
+            # unit label remains visible. Background pixels cannot be vitals.
+            if not vehicle_hud_visible(frame):
+                hp = fuel = None
+            else:
+                hp, fuel = hp or None, fuel or None
         return HUD(hp, fuel, self.nav.analyze(minimap),
                    self.pumps(frame, objects) if find_pumps else (),
                    self.available_order(frame) if find_orders else None,

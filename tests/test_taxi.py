@@ -26,8 +26,8 @@ ZONE = replace(IDLE, nav=Navigation(0, 0, True, True))
 
 def calibrated(config):
     f = TaxiFSM(config)
-    for t in (-.3, -.2, -.1):
-        assert f.update(IDLE, 0, t).action is None
+    for t in (-.2, -.1, 0.):
+        assert f.update(IDLE, 0, t).action == ("/cmenu" if t == 0 else None)
     assert f.control_ready and f.state == State.TAKE_ORDER
     return f
 
@@ -35,7 +35,7 @@ def calibrated(config):
 @pytest.mark.parametrize("on_foot", [True, False])
 def test_complete_order(config, on_foot):
     f = calibrated(config)
-    assert f.update(IDLE, 0, 0).action == "/cmenu"
+    assert f.phase == "select_delivery"
     assert f.update(IDLE, 0, .39).action is None
     assert f.update(IDLE, 0, .4).action == "select_delivery"
     assert f.update(IDLE, 0, .79).action is None
@@ -60,9 +60,9 @@ def test_complete_order(config, on_foot):
     assert f.state == State.DRIVE_TO_DROPOFF
     f.update(IDLE, 0, 22, event=OrderEvent(f.order_id, "delivered", 22))
     assert f.state == State.COMPLETE
-    for t in (23, 23.1, 23.2):
+    for t in (23, 23.1):
         assert f.update(IDLE, 0, t).action is None
-    assert f.update(IDLE, 0, 23.3).action == "/cmenu"
+    assert f.update(IDLE, 0, 23.2).action == "/cmenu"
 
 
 @pytest.mark.parametrize("dialog_open", [False, True])
@@ -157,6 +157,9 @@ def test_repair_priority_resume_and_cooldown(config):
     f = calibrated(config)
     f.enter(State.DRIVE_TO_DROPOFF, 0)
     damaged = replace(ROAD, health=.29, fuel=.06)
+    for t in (1.6, 1.7, 1.8, 1.9):
+        f.update(damaged, 30, t)
+        assert f.state != State.PAUSED
     assert f.update(damaged, 30, 2).motion == "low_hp"
     assert f.state == State.PAUSED and not f.control_ready
     assert f.update(ROAD, 0, 3).action is None
@@ -166,6 +169,7 @@ def test_repair_priority_resume_and_cooldown(config):
 @pytest.mark.parametrize("urgent,by_timeout", [(True, False), (False, True)])
 def test_station_queue_fill_and_restore(config, urgent, by_timeout):
     f = calibrated(config)
+    f.enter(State.TAKE_ORDER, 0)
     if urgent:
         f.enter(State.DRIVE_TO_DROPOFF, 0)
         f.update(replace(ROAD, fuel=.14), 30, 0)
@@ -223,6 +227,8 @@ def test_hud_and_minimap_pixels(config):
     cv2.circle(image,(113,100),4,(0,255,255),-1)
     hud = HUDPerception(cfg).read(image, [], vehicle_hud=True)
     assert hud.health == .5 and hud.fuel == .25
+    without_speed = HUDPerception(cfg).read(image, [], vehicle_hud=False)
+    assert (without_speed.health, without_speed.fuel) == (.5, .25)
     assert hud.nav.gps_angle > 0 and hud.nav.curvature > 0
     assert hud.nav.near_checkpoint and not hud.nav.arrived_at_checkpoint
     blank = HUDPerception(cfg).read(image*0, [], vehicle_hud=False)
@@ -284,11 +290,11 @@ def test_join_road_from_courtyard_then_follow_line(config, leg):
     def step(hud, view, t, speed=0):
         intent = f.update(hud, speed, t, on_road=p.on_road(view))
         return p.decide(view, hud, intent, speed, t, recovery_enabled=f.on_delivery_leg)
-    assert step(marker, scene, 0).target == 0
+    assert step(marker, scene, 0).target == 14
     assert step(marker, scene, 1.3).reverse_until == 0
     road[:, 15:185] = 1
     captured = replace(scene, lane=Lane((100,60), 0, 0))
-    assert step(ROAD, captured, 4, 8).target == 0
+    assert step(ROAD, captured, 4, 8).target > 0
     step(ROAD, captured, 4.1, 8)
     motion = step(ROAD, captured, 4.2, 8)
     assert motion.reason == "navigate" and motion.target > 0
@@ -434,6 +440,7 @@ def test_join_hold_requires_two_seconds_and_consecutive_moving_frames(config):
 
 @pytest.mark.parametrize("mode", ["join_road", "drive"])
 def test_weak_distant_and_side_pavement(config, mode):
+    config["camera"]["auto_align"] = True
     p = TaxiPlanner(config)
     road = np.zeros((100, 200), np.uint8)
     scene = Scene(road, road*0, None, [], "CPU", 1)
@@ -482,7 +489,7 @@ def test_yard_target_with_confirmed_or_estimated_speed(config, estimated, limit)
     step(6)
     assert step(6).target == limit
     road[:, :110] = 0
-    assert step(6).target == 0
+    assert 0 < step(6).target <= limit
     assert step(None).target == 0
 
 
@@ -556,8 +563,8 @@ def test_uturn_trigger_alignment_and_cooldown(config, leg, sign):
     turn = step(6.51, sign)
     assert f.phase == "UTURN" and turn.turn_direction == sign
     assert step(6.6, -.45*sign) == turn
-    assert step(7, .44*sign).motion == "camera_align"
-    assert step(7.1, .44*sign).motion == "camera_align"
+    assert step(7, .44*sign).motion == "drive"
+    assert step(7.1, .44*sign).motion == "drive"
     assert step(7.2, .44*sign).motion == "drive"
     assert f.state == leg and f.phase == "open"
     assert step(8, sign).motion == step(16.99, sign).motion == "drive"
@@ -609,7 +616,7 @@ def test_macro_scan_codes_coordinate_origin_and_cancellation(config):
     m = GameActions(lambda: True, config)
     m._key = Mock()
     m.send_chat_command("/gps")
-    assert m._key.call_args_list == [call(0x40), *(call(ord(c),unicode=True) for c in "/gps"), call(0x1C)]
+    assert m._key.call_args_list == [call(0x40, on_down=m.chat_open.set), *(call(ord(c),unicode=True) for c in "/gps"), call(0x1C, on_down=m.chat_open.clear)]
     m.toggle_engine()
     m.enter_exit_car()
     assert m._key.call_args_list[-2:] == [call(0x1D),call(0x21)]
@@ -675,20 +682,22 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     monkeypatch.setattr(game_input, "GameActions", lambda *args: actions)
     log = tmp_path / "ticks.jsonl"
     drive.main(["--tick-log", str(log)])
-    assert issued == ["camera_fine", "/cmenu", "select_delivery", "menu_enter"]
+    assert issued == ["/cmenu", "select_delivery", "menu_enter"]
     assert sum(sample.reason == "input_pending" for sample in samples) >= 5
     for previous, current in zip(samples, samples[1:]):
         assert drive_decision(previous, current.captured, 0)[1] != "frame_timeout"
     assert all(json.loads(row).get("reason") != "frame_timeout" for row in log.read_text().splitlines())
     last = driver.submit.call_args.args[0]
     assert last.taxi_state == "DRIVE_TO_PICKUP" and last.target > 0 and last.backend == "SendInput"
-    assert last.reason == "join_road" and last.steering == last.lane == 0 and last.target <= 16
+    assert last.reason == "join_road" and 0 < last.steering <= .35 and last.lane == 0 and last.target <= 16
 
 
 def test_repair_during_station_queue(config):
     f = calibrated(config)
     f.enter(State.REFUEL,0,"queue")
     busy = replace(ZONE, health=.29, pumps=(Pump(.5,.8,True),))
+    for t in (9.6, 9.7, 9.8, 9.9):
+        f.update(busy, 0, t)
     assert f.update(busy,0,10).motion == "low_hp"
     assert f.update(IDLE,0,11).action is None and f.state == State.PAUSED
 
@@ -713,7 +722,7 @@ def test_pad_guard_releases_lt_on_increasing_speed(monkeypatch):
 def test_profile_hud_corners(config):
     for key, expected in {
         "minimap_roi": (5,700,140,250), "health_bar_roi": (955,875,35,85),
-        "fuel_bar_roi": (955,775,35,90), "speed_roi": (910,800,80,120),
+        "fuel_bar_roi": (955,775,35,90), "speed_roi": (880,824,100,83),
     }.items():
         assert pixels(config[key], (1000,1000,3)) == expected
 
@@ -773,3 +782,70 @@ def test_delivery_selects_second_item_without_click(config):
     macros.tap_menu = Mock()
     macros.execute("select_delivery", None, None)
     assert macros.tap_menu.call_args_list == [call("down"), call("enter")]
+
+
+def test_chat_wire_packets_ignore_layout(config, monkeypatch):
+    chat = GameActions(lambda: True, config)
+    packets = []
+    def capture(event):
+        key = event.value.ki
+        packets.append((key.wVk, key.wScan, key.dwFlags))
+    monkeypatch.setattr(chat, "_send", capture)
+    monkeypatch.setattr(chat, "_hold", lambda duration: None)
+    chat.send_chat_command("/cmenu")
+    assert packets[:2] == [(0, 0x40, 8), (0, 0x40, 10)]
+    assert packets[2:-2] == [(0, ord(ch), flag) for ch in "/cmenu" for flag in (4, 6)]
+    assert packets[-2:] == [(0, 0x1C, 8), (0, 0x1C, 10)]
+    assert not chat.chat_open.is_set()
+
+
+@pytest.mark.parametrize("focused", [True, False])
+def test_interrupted_chat_esc_cleanup(config, monkeypatch, focused):
+    chat = GameActions(lambda: True, config)
+    monkeypatch.setattr(chat, "_send", lambda event: None)
+    cleanup = Mock()
+    monkeypatch.setattr(chat.menu_keyboard, "send", cleanup)
+    def cancel(duration):
+        raise ActionCancelled()
+    monkeypatch.setattr(chat, "_hold", cancel)
+    chat.cleanup_allowed = lambda: focused
+    with pytest.raises(ActionCancelled):
+        chat.send_chat_command("/cmenu")
+    if not focused:
+        cleanup.assert_not_called()
+        assert chat.chat_open.is_set()
+        chat.cleanup_allowed = lambda: True
+        chat.close_owned_chat()
+    assert cleanup.call_args_list == [call("esc", True), call("esc", False)]
+    assert not chat.chat_open.is_set()
+
+
+def test_full_delivery_using_minimap_without_receipts(config):
+    f = TaxiFSM(config)
+    for i, expected in enumerate([None, None, "/cmenu"]):
+        assert f.update(IDLE, 0, i*.1, camera_issue="oblique_ego_view").action == expected
+    assert f.update(IDLE, 0, .7).action == "select_delivery"
+    assert f.update(IDLE, 0, 1.2).action == "menu_enter"
+    assert f.update(ROAD, 0, 1.3).motion == "join_road"
+    f.update(ZONE, 12, 2.)
+    assert f.state == State.PICKUP
+    f.update(ZONE, 0, 2.1)
+    f.update(IDLE, 0, 2.2)
+    f.update(ROAD, 0, 2.3)
+    assert f.state == State.DRIVE_TO_DROPOFF
+    f.update(ZONE, 12, 3.)
+    for t in (3.1, 3.2, 3.3):
+        f.update(IDLE, 0, t)
+    assert f.state == State.COMPLETE
+
+
+def test_route_only_exit_and_obstacle_override(config):
+    road = np.zeros((100, 200), np.uint8)
+    scene = Scene(road, road, None, [], "CPU", 1)
+    planner = TaxiPlanner(config)
+    assert planner.decide(scene, IDLE, Intent("join_road"), 0, 0).target == 0
+    clear = planner.decide(scene, ROAD, Intent("join_road"), 0, .1)
+    assert 14 <= clear.target <= 18 and 0 < clear.steer <= .35
+    scene.objects.append(Detection("car", .9, (75, 38, 40, 32), 3))
+    blocked = planner.decide(scene, ROAD, Intent("join_road"), 0, .2)
+    assert blocked.target == 0 and blocked.reason == "close_obstacle"

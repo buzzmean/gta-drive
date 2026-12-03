@@ -9,19 +9,25 @@ import cv2
 from .ai_perception import Perception
 from .config import load_config, pixels
 from .control import Sample, drive_decision
-from .hud_perception import HUDPerception
+from .hud_perception import HUDPerception, VitalFilter
+from .order_receipt import ScreenReceipts
 from .planner import TaxiPlanner, red_signal
 from .speedometer import SpeedHistory, Speedometer
-from .taxi_fsm import Intent, TaxiFSM
+from .taxi_fsm import Intent, State, TaxiFSM
 
 
-def replay(path, times=None):
-    cfg = load_config()
+def replay(path, times=None, *, config=None):
+    cfg = load_config() if config is None else config
     ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
     ai.camera_mode = cfg["camera"]["mode"]
+    ai.auto_align = cfg["camera"]["auto_align"]
+    ai.require_taillights = cfg["camera"]["require_taillights"]
     ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()
+    meter.warm_up()
+    receipts = ScreenReceipts(cfg["order_receipts"], meter.ocr) if cfg.get("order_receipts") else None
     speeds, planner, mission = SpeedHistory(), TaxiPlanner(cfg), TaxiFSM(cfg)
+    vitals = VitalFilter()
     eligibility = TaxiPlanner(cfg)
     mission.begin_camera_check()
     capture = cv2.VideoCapture(str(path))
@@ -44,10 +50,16 @@ def replay(path, times=None):
             speed = speeds.update(meter.read(frame), t)
             scene = ai.analyze(frame)
             model_time = monotonic()
-            hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t)
+            hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t,
+                               find_dialog=mission.state == State.TAKE_ORDER)
+            hud = vitals.update(hud, t)
             eligible = eligibility.decide(scene, hud, Intent("join_road"), speed, t)
+            event = None
+            if receipts and mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF, State.DRIVE_TO_PICKUP):
+                event = receipts.read(frame, mission, t, stopped=speeds.last_valid == t and speed <= 1)
             intent = mission.update(hud, speed if speeds.last_valid == t else None, t,
-                                    on_road=planner.on_road(scene) and eligible.clear_corridor,
+                                    on_road=planner.on_road(scene), event=event,
+                                    accepted=receipts is not None and receipts.accepted(mission.order_id+1, t),
                                     fresh=monotonic()-captured <= .6,
                                     camera_issue=scene.camera_issue,
                                     lane_offset=scene.lane.lane_offset if scene.lane else None)
@@ -59,7 +71,7 @@ def replay(path, times=None):
                             taxi_state=mission.state.value, reverse_until=motion.reverse_until)
             keys, reason = drive_decision(sample, t, epoch)
             applied_throttle = "w" in keys
-            yield dict(control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
+            yield dict(hp=hud.health, fuel=hud.fuel, ready_frames=mission.ready_frames, lane=scene.lane.lane_offset if scene.lane else None, control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
                        model_age_ms=(monotonic()-model_time)*1000, speed=speed, estimated=speeds.last_valid != t,
                        gps_angle=hud.nav.gps_angle, has_route_line=hud.nav.has_route_line,
                        line_quality=getattr(hud.nav, "line_quality", None), speed_source="rapidocr" if speeds.last_valid == t else "held" if speed is not None else "unknown",

@@ -236,6 +236,8 @@ class Scene:
 
 
 class Perception:
+    auto_align = False
+    require_taillights = False
     camera_mode = "third_person"
     ego_mask = DEFAULT_EGO_MASK
 
@@ -276,7 +278,8 @@ class Perception:
         left, top, right, bottom = self.ego_mask
         body = int(left*w), int(top*h), int(right*w), int(bottom*h)
         return Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
-                     motion, third_person_issue(road, ego_box, self.ego_mask), ego_box,
+                     motion, third_person_issue(road, ego_box, self.ego_mask, frame,
+                                               self.require_taillights) if self.auto_align else None, ego_box,
                      ego_mask=self.ego_mask)
 
 

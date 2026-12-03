@@ -33,12 +33,15 @@ def test_low_fuel_finishes_delivery_then_latches_pause():
 
 
 @pytest.mark.parametrize("fuel,hp,reason", [(.10, .9, "fuel_critical"), (.8, .29, "low_hp"),
-                                          (.8, .70, "damage_stop")])
-def test_vital_stop_is_immediate_and_latched(fuel, hp, reason):
+                                          (.8, .60, "damage_stop")])
+def test_vital_stop_requires_five_frames_and_latches(fuel, hp, reason):
     mission = TaxiFSM(load_config())
     mission.enter(State.DRIVE_TO_PICKUP, 0)
     mission.update(ROAD, 20, 1)
-    result = mission.update(replace(ROAD, fuel=fuel, health=hp), 20, 1.3)
+    for i in range(5):
+        result = mission.update(replace(ROAD, fuel=fuel, health=hp), 20, 1.1+.1*i)
+        if i < 4:
+            assert mission.state != State.PAUSED
     assert result.motion == reason and result.action is None
     assert mission.state == State.PAUSED and mission.pause_reason == reason
     assert mission.update(ROAD, 0, 15).motion == reason
@@ -105,7 +108,9 @@ def test_deadman_counts_progress_and_distinct_failed_frames():
         assert not dog.tick(200.1, 1, "frame_timeout")
     for frame in range(2, 5):
         assert not dog.tick(201, frame, "camera_misaligned")
-    assert dog.tick(201, 5, "frame_timeout")
+    assert not dog.tick(201, 5, "frame_timeout")
+    dog.observe(202., 1, 0, False, 0)
+    assert not dog.tick(999., 9, "mission_stop")
 
 
 def test_log_rotation_is_bounded_and_survives_restart(tmp_path):
@@ -130,7 +135,7 @@ def test_deadman_pauses_control_if_producer_freezes(monkeypatch):
     control.active, control.emergency, control.epoch = True, False, 1
     control.held = {"w"}
     control.progress = ProgressWatchdog(load_config()["supervision"])
-    control.progress.reset(1)
+    control.progress.observe(1, 1, 1, True, 0)
     control.sample = Sample(1, 8, 1, 16, 0, 0, "join_road", frame_id=15)
     ticks = iter([False, True])
     monkeypatch.setattr(control.done, "wait", lambda _: next(ticks))
@@ -138,3 +143,45 @@ def test_deadman_pauses_control_if_producer_freezes(monkeypatch):
     control.loop()
     assert not control.active and not control.held and control.pause_reason == "no_progress_timeout"
     control.device.send.assert_called_once_with("w", False)
+
+
+def test_single_arc_spike_cannot_trigger_pause_but_sustained_damage_can():
+    from src.hud_perception import VitalFilter
+
+    mission = TaxiFSM(load_config())
+    mission.enter(State.DRIVE_TO_PICKUP, 0)
+    filt = VitalFilter()
+    def observe(t, hp, fuel):
+        hud = filt.update(replace(ROAD, health=hp, fuel=fuel), t)
+        return hud, mission.update(hud, 12, t).motion
+
+    assert observe(0., .84, .66)[0].health == .84
+    observe(.1, .84, .66)
+    for t, hp, fuel in ((.2, .15, .85), (.3, .84, .66), (.4, .84, .05), (.5, .84, .66)):
+        hud, reason = observe(t, hp, fuel)
+        assert hud.health == .84 and hud.fuel == .66 and mission.state != State.PAUSED
+    assert observe(.6, .54, .66)[0].health == .84
+    for t in (.7, .8, .9, 1.):
+        assert observe(t, .54, .66)[1] != "damage_stop"
+    assert observe(1.1, .54, .66)[1] == "damage_stop"
+    assert filt.update(replace(ROAD, health=None), .8).health is None
+    assert filt.update(ROAD, 3.).health == ROAD.health
+
+
+def test_vital_filter_reports_latest_until_three_fresh_samples():
+    from src.hud_perception import VitalFilter
+
+    filt = VitalFilter()
+    for t, hp, fuel, expected in [(0., .84, .66, (.84, .66)),
+                                  (.1, .77, .85, (.77, .85)),
+                                  (.2, .82, .64, (.82, .66))]:
+        sample = filt.update(replace(ROAD, health=hp, fuel=fuel), t)
+        assert (sample.health, sample.fuel) == expected
+
+
+@pytest.mark.parametrize("stage,speed", [(State.CALIBRATE, 0), (State.DRIVE_TO_PICKUP, 0)])
+def test_stationary_arc_background_change_never_counts_as_damage(stage, speed):
+    mission = TaxiFSM(load_config())
+    mission.enter(stage, 0)
+    for i, hp in enumerate([.60, .85, .90] + [.60]*8):
+        assert mission.vital_issue(replace(ROAD, health=hp), i*.08, speed) is None

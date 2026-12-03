@@ -53,17 +53,21 @@ class GameWindow:
 class ProgressWatchdog:
     def __init__(self, config):
         self.timeout = config["no_progress_s"]
-        self.limit = config["critical_failures"]
         self.reset(0.)
 
     def reset(self, now):
+        self.driving = False
         self.last_progress = now
         self.milestone = (0, 0)
         self.recent_routes = deque(maxlen=64)
-        self.failures = 0
-        self.failed_frame = None
 
     def observe(self, now, order, stage, moving, route_bits):
+        if stage not in (1, 3):
+            self.reset(now)
+            return
+        if not self.driving:
+            self.reset(now)
+            self.driving = True
         # Menu retries and camera state changes never advance this watermark.
         if now-self.last_progress >= self.timeout:
             return
@@ -77,10 +81,4 @@ class ProgressWatchdog:
             self.recent_routes.append(route_bits)
 
     def tick(self, now, frame_id, reason):
-        if reason in ("camera_misaligned", "frame_timeout"):
-            if self.failed_frame != frame_id:
-                self.failures += 1
-                self.failed_frame = frame_id
-        elif frame_id != self.failed_frame:
-            self.failures = 0
-        return now-self.last_progress >= self.timeout or self.failures >= self.limit
+        return self.driving and now-self.last_progress >= self.timeout

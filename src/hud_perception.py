@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
+from statistics import median
 from math import atan2, pi
 
 import cv2
@@ -210,6 +212,26 @@ def central_dialog_visible(frame):
     return False
 
 
+class VitalFilter:
+    """One sample per captured frame, independent histories for the two arcs."""
+    def __init__(self):
+        self.bars = {name: deque(maxlen=3) for name in ("health", "fuel")}
+
+    def update(self, hud, now):
+        result = {}
+        for name, history in self.bars.items():
+            value = getattr(hud, name)
+            if history and not 0 < now-history[-1][0] <= .6:
+                history.clear()
+            if value is None:
+                result[name] = None
+                continue
+            history.append((now, value))
+            values = [v for _, v in history]
+            result[name] = median(values) if len(values) == 3 else value
+        return replace(hud, **result)
+
+
 class HUDPerception:
     def __init__(self, config):
         self.config = config
@@ -259,12 +281,15 @@ class HUDPerception:
     def read(self, frame, objects, *, vehicle_hud, find_pumps=False, find_orders=False, find_dialog=False):
         c = self.config["hud"]
         def read_bar(name):
-            if not vehicle_hud:
-                return None
             roi = pixels(self.config[name+"_bar_roi"], frame.shape)
             return arc_fraction(crop(frame, roi), c[name+"_hsv"], c.get(name+"_arc_span"))
         minimap = crop(frame, pixels(self.config["minimap_roi"], frame.shape))
-        return HUD(read_bar("health"), read_bar("fuel"), self.nav.analyze(minimap),
+        hp, fuel = read_bar("health"), read_bar("fuel")
+        if not vehicle_hud:
+            # Positive arc evidence survives a missed digit. A missing arc alone
+            # cannot establish a zero reading without a confirmed vehicle HUD.
+            hp, fuel = hp or None, fuel or None
+        return HUD(hp, fuel, self.nav.analyze(minimap),
                    self.pumps(frame, objects) if find_pumps else (),
                    self.available_order(frame) if find_orders else None,
                    find_dialog and central_dialog_visible(frame))

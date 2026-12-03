@@ -38,6 +38,7 @@ class TaxiFSM:
         self.h = config["hud"]
         self.state = State.CALIBRATE
         self.preflight = config["preflight"]
+        self.calibrate_blockers = ()
         self.control_ready = False
         self.ready_frames = 0
         self.last_ready = None
@@ -59,10 +60,15 @@ class TaxiFSM:
         self.behind_since = None
         self.turn_direction = 0
         self.uturn_after = 0.
+        self.order_line_seen = False
         self.order_id = 0
         self.stopped = False
         self.safety = config["supervision"]
         self.hp_samples = deque()
+        self.vital_stamp = None
+        self.vital_counts = {}
+        self.damage_baseline = None
+        self.delivery_clear_frames = 0
         self.fuel_due = False
         self.pause_reason = None
         self.camera = config["camera"]
@@ -80,30 +86,43 @@ class TaxiFSM:
         if self.state == State.PAUSED:
             self.state, self.phase = State.CALIBRATE, "check"
             self.pause_reason = None
-            self.hp_samples.clear()
+            self.vital_stamp = None
 
-    def vital_issue(self, hud, now):
-        if hud.health is not None and hud.health < self.safety["hp_critical"]:
-            return "low_hp"
+    def vital_issue(self, hud, now, speed):
+        if now == self.vital_stamp:
+            return None
+        if self.vital_stamp is None or not 0 < now-self.vital_stamp <= self.preflight["max_gap"]:
+            self.vital_counts.clear()
+            self.hp_samples.clear()
+            self.damage_baseline = None
+        self.vital_stamp = now
+        hp = hud.health
+        moving = speed is not None and speed > 0 and self.state != State.CALIBRATE
+        if moving and hp is not None:
+            while self.hp_samples and now-self.hp_samples[0][0] > self.safety["damage_window_s"]:
+                self.hp_samples.popleft()
+            if self.damage_baseline is None:
+                self.damage_baseline = max((v for _, v in self.hp_samples), default=hp)
+            drop = self.damage_baseline-hp > self.safety["damage_drop"] + 1e-9
+            self.hp_samples.append((now, hp))
+        else:
+            self.hp_samples.clear()
+            drop = False
+        if not drop:
+            self.damage_baseline = None
+        for reason, active in (("low_hp", hp is not None and hp < self.safety["hp_critical"]),
+                               ("fuel_critical", hud.fuel is not None and hud.fuel <= self.safety["fuel_critical"]),
+                               ("damage_stop", drop)):
+            self.vital_counts[reason] = self.vital_counts.get(reason, 0)+1 if active else 0
+            if self.vital_counts[reason] >= self.safety["vital_frames"]:
+                return reason
         if hud.fuel is not None:
-            if hud.fuel <= self.safety["fuel_critical"]:
-                return "fuel_critical"
             if hud.fuel <= self.safety["fuel_low_after_order"]:
                 self.fuel_due = True
             elif self.state == State.REFUEL or (self.state == State.CALIBRATE and
                     (not self.resume_stage or self.resume_stage[0] in (State.TAKE_ORDER, State.COMPLETE))):
                 self.fuel_due = False
-        if hud.health is not None:
-            cut = now-self.safety["damage_window_s"]
-            while self.hp_samples and self.hp_samples[0][0] < cut:
-                self.hp_samples.popleft()
-            if any(hp-hud.health >= self.safety["damage_drop"] for _, hp in self.hp_samples):
-                return "damage_stop"
-            if not self.hp_samples or self.hp_samples[-1][0] != now:
-                self.hp_samples.append((now, hud.health))
-        if self.state == State.CALIBRATE and self.fuel_due and hud.fuel is not None and hud.fuel <= self.preflight["min_fuel"]:
-            return "fuel_low_after_order"
-        initial_refuel = self.state == State.TAKE_ORDER and self.phase == "open" and self.order_id == 0
+        initial_refuel = self.state == State.TAKE_ORDER and self.order_id == 0
         if self.fuel_due and self.state in (State.TAKE_ORDER, State.COMPLETE) and not initial_refuel:
             return "fuel_low_after_order"
         return None
@@ -119,15 +138,24 @@ class TaxiFSM:
         self.road_frames = 0
 
     def stationary_hud(self, hud, speed):
-        return (speed == 0 and hud.health is not None and hud.fuel is not None
-                and hud.health > self.preflight["min_hp"] and hud.fuel > self.preflight["min_fuel"])
+        return speed == 0
 
     def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready):
-        valid = input_ready and self.stationary_hud(hud, speed) and camera_issue is None
+        blockers = []
+        if not input_ready:
+            blockers.append("input_not_ready")
+        if speed != 0:
+            blockers.append("speed_unreadable" if speed is None else "moving")
+        if camera_issue:
+            blockers.append(camera_issue)
+        self.calibrate_blockers = tuple(blockers)
+        valid = not blockers
         if self.last_ready is None or not 0 < now-self.last_ready <= self.preflight["max_gap"]:
             self.ready_frames = 0
         self.ready_frames = self.ready_frames+1 if valid else 0
         self.last_ready = now if valid else None
+        if valid and lane_offset is not None and abs(lane_offset) <= .20:
+            self.next_camera_attempt = max(self.next_camera_attempt, now+self.camera["settle_seconds"])
         if camera_issue and input_ready and speed == 0 and not hud.dialog_open:
             return self.camera_guard(camera_issue, now, lane_offset)
         if self.ready_frames >= self.preflight["frames"]:
@@ -138,6 +166,10 @@ class TaxiFSM:
             if state in (State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF) and phase == "open":
                 phase = "JOIN_ROAD"
             self.enter(state, now, phase)
+            if state == State.TAKE_ORDER and phase == "open" and not self.fuel_due and not (
+                    hud.health is not None and hud.health < self.d["repair_threshold"]):
+                self.order_line_seen = hud.nav.has_route_line
+                return self.phase_to("select_delivery", now, "/cmenu")
         return Intent("calibrate")
 
     def reset_camera(self):
@@ -148,7 +180,8 @@ class TaxiFSM:
 
     def begin_camera_check(self):
         self.reset_camera()
-        self.camera_phase = "CAMERA_ALIGN"
+        if self.camera["auto_align"]:
+            self.camera_phase = "CAMERA_ALIGN"
 
     def camera_observation_gap(self, now):
         if self.camera_phase == "CAMERA_ALIGN":
@@ -157,6 +190,8 @@ class TaxiFSM:
 
     def camera_guard(self, issue, now, lane_offset=None):
         self.cycle_view_now = False
+        if not self.camera["auto_align"]:
+            return None
         if self.camera_phase == "FAILED":
             return Intent("camera_misaligned")
         if now < self.view_ready_at:
@@ -261,7 +296,9 @@ class TaxiFSM:
             return Intent()
         if self.state == State.PAUSED:
             return Intent(self.pause_reason)
-        issue = self.vital_issue(hud, now if vital_time is None else vital_time) if fresh else None
+        if not self.camera["auto_align"]:
+            camera_issue = None
+        issue = self.vital_issue(hud, now if vital_time is None else vital_time, speed) if fresh else None
         if issue:
             return self.pause(issue)
         if (fresh and self.fuel_due and self.control_ready and self.state == State.TAKE_ORDER
@@ -314,13 +351,19 @@ class TaxiFSM:
                     return camera_intent
             return self.refuel(hud, stopped, now)
         if self.state == State.TAKE_ORDER:
-            if self.phase in ("confirm", "retry") and visible and not hud.dialog_open and accepted:
+            appeared = nav.has_route_line and not self.order_line_seen
+            if not hud.dialog_open:
+                self.order_line_seen = nav.has_route_line
+            after_start = self.phase in ("confirm", "retry")
+            if (not hud.dialog_open and ((after_start and (accepted or nav.has_route_line))
+                    or (self.phase in ("select_delivery", "start_delivery") and appeared))):
                 self.order_id += 1
                 self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
                 self.road_frames = 0
                 return self.camera_guard(camera_issue, now, lane_offset) or self.drive_intent(nav, on_road, now, speed)
             retry_ready = self.phase == "retry" and age >= self.t["empty_order_retry"]
             if (self.phase == "open" or retry_ready) and stopped:
+                self.order_line_seen = hud.nav.has_route_line
                 return self.phase_to("select_delivery", now, "/cmenu")
             if self.phase == "select_delivery" and age >= self.t["menu_step_delay"]:
                 return self.phase_to("start_delivery", now, "select_delivery")
@@ -338,7 +381,7 @@ class TaxiFSM:
                 self.phase_to("open", now)
                 self.uturn_after = now + 10.
                 self.was_near = False
-                if not nav.arrived_at_checkpoint:
+                if self.camera["auto_align"] and not nav.arrived_at_checkpoint:
                     self.camera_phase = "CAMERA_ALIGN"
                     self.camera_good_frames = 1
                     return Intent("camera_align")
@@ -357,7 +400,9 @@ class TaxiFSM:
         if self.state == State.PICKUP:
             # A marker leaving the minimap or an interaction timeout is not
             # proof of loading the delivery. Await a scoped stage receipt.
-            if confirmed and event.stage == "picked_up":
+            route_changed = self.new_route_visible(nav)
+            if ((confirmed and event.stage == "picked_up") or (self.phase in ("wait", "verify")
+                    and stopped and nav.has_route_line and not nav.arrived_at_checkpoint and route_changed)):
                 return self.enter(State.DRIVE_TO_DROPOFF, now, 'JOIN_ROAD')
             if self.phase == "stop" and stopped:
                 return self.phase_to("wait", now)
@@ -374,10 +419,12 @@ class TaxiFSM:
             return Intent()
         if self.on_delivery_leg:
             if nav.arrived_at_checkpoint or (self.was_near and not visible):
+                self.delivery_clear_frames = 0
                 return self.phase_to("deliver", now)
             self.was_near = nav.near_checkpoint
         if self.phase == "deliver":
-            if confirmed and event.stage == "delivered" and stopped:
+            self.delivery_clear_frames = self.delivery_clear_frames+1 if stopped and not visible and not nav.has_route_line else 0
+            if stopped and ((confirmed and event.stage == "delivered") or self.delivery_clear_frames >= 3):
                 self.control_ready = False
                 return self.enter(State.COMPLETE, now)
             return Intent()

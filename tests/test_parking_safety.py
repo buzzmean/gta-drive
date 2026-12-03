@@ -15,6 +15,12 @@ from src.planner import TaxiPlanner
 from src.taxi_fsm import Intent
 
 
+def aligned_config():
+    cfg = load_config()
+    cfg["camera"].update(auto_align=True, require_taillights=True)
+    return cfg
+
+
 def observation():
     mask = np.zeros((100, 200), np.uint8)
     mask[:, 12:188] = 1
@@ -24,8 +30,8 @@ def observation():
 HUD_ROUTE = HUD(.9, .8, Navigation(0, has_route_line=True))
 
 
-def steps(scene, *, red=False, mode="join_road"):
-    planner = TaxiPlanner(load_config())
+def steps(scene, *, red=False, mode="join_road", config=None):
+    planner = TaxiPlanner(config or load_config())
     return [planner.decide(scene, HUD_ROUTE, Intent(mode), 4, i/10, red) for i in range(5)]
 
 
@@ -37,9 +43,9 @@ def test_courtyard_gap_and_side_exit():
     scene = observation()
     # Disconnected distant pavement, separated by a continuous lateral gap.
     scene.drivable_area[49:54] = 0
-    assert all(m.target == 0 for m in steps(scene))
+    assert all(m.target == 0 for m in steps(scene, config=aligned_config()))
     scene.drivable_area[49:54, 117:156] = 1
-    choice = steps(scene)[-1]
+    choice = steps(scene, config=aligned_config())[-1]
     assert choice.target > 0 and choice.steer > 0
 
 
@@ -64,7 +70,7 @@ def test_watchdog_without_producer():
 
 def test_no_blind_reverse_or_repeated_failed_exit():
     scene = observation()
-    planner = TaxiPlanner(load_config())
+    planner = TaxiPlanner(aligned_config())
     scene.drivable_area[:] = 0
     for i in range(80):
         m = planner.decide(scene, HUD_ROUTE, Intent("join_road"), 0, i/10)
@@ -78,14 +84,14 @@ def test_recorded_parking_episodes(monkeypatch):
     path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.02 - 07.56.52.17.DVR.mp4"
     if not path.is_file():
         pytest.skip("Optional real DVR recording is unavailable")
-    rows = list(replay(path))
+    rows = list(replay(path, config=aligned_config()))
     assert [r["media_s"] for r in rows] == [i/2 for i in range(28, 59)]
     requests = [r for r in rows if r["action"] in ("camera_fine", "camera_coarse")]
-    camera = load_config()["camera"]
+    camera = aligned_config()["camera"]
     assert (camera["mode"], camera["max_attempts"], camera["settle_seconds"]) == ("third_person", 16, .5)
     assert 0 < len(requests) <= camera["max_attempts"]
     assert all(r["state"] in ("CALIBRATE", "PAUSED") and not r["control_ready"] and r["action"] != "/cmenu" for r in rows)
-    assert rows[-1]["state"] == "PAUSED" and rows[-1]["reason"] == "damage_stop"
+    assert all(r["state"] == "CALIBRATE" and r["reason"] != "damage_stop" for r in rows)
     assert all(r["camera_misaligned"] and r["corridor"]["state"] == "UNKNOWN" for r in rows)
     for episode in (rows[:12], rows[12:]):
         assert all(r["applied"] == [] and r["adapter"] == "dry-run" for r in episode)
@@ -201,7 +207,7 @@ def test_screen_receipt_requires_verified_id_and_rejects_repeated_text():
 def test_bad_camera_preempts_drive_and_resumes_after_settling(box, issue):
     from src.corridor import third_person_issue
     from src.taxi_fsm import State, TaxiFSM
-    cfg = load_config()
+    cfg = aligned_config()
     f, p = TaxiFSM(cfg), TaxiPlanner(cfg)
     scene = observation()
     scene.camera_issue = third_person_issue(scene.drivable_area, box)
@@ -221,7 +227,7 @@ def test_bad_camera_preempts_drive_and_resumes_after_settling(box, issue):
 
 def test_camera_budget_and_view_switch_cooldown():
     from src.taxi_fsm import State, TaxiFSM
-    cfg = load_config()
+    cfg = aligned_config()
     f = TaxiFSM(cfg)
     f.enter(State.DRIVE_TO_DROPOFF, 0)
     f.camera.update(mode="hood", max_attempts=5)
@@ -234,7 +240,7 @@ def test_camera_budget_and_view_switch_cooldown():
 def test_alignment_waits_for_three_fresh_views_across_pulse_deadline():
     from src.taxi_fsm import TaxiFSM
 
-    mission = TaxiFSM(load_config())
+    mission = TaxiFSM(aligned_config())
     assert mission.camera_guard("oblique_ego_view", 0).action == "camera_coarse"
     assert mission.camera_guard(None, .69).action is None
     assert mission.camera_guard("ego_geometry_unobserved", .71).action is None
@@ -269,8 +275,9 @@ def test_rear_view_in_delivery_recording():
     if not path.is_file():
         pytest.skip("Optional delivery DVR recording is unavailable")
     ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    ai.auto_align = ai.require_taillights = True
     capture = cv2.VideoCapture(str(path))
-    mission = TaxiFSM(load_config())
+    mission = TaxiFSM(aligned_config())
     mission.camera_guard("oblique_ego_view", 14)
     try:
         for t in (14.80, 14.85, 14.90):
@@ -318,7 +325,7 @@ def test_cycle_camera_sends_v_scan_code():
 def test_two_stage_camera_uses_relative_mouse_only(monkeypatch, lane, action, dx):
     from src.game_input import GameActions
     from src.taxi_fsm import TaxiFSM
-    cfg = load_config()
+    cfg = aligned_config()
     mission = TaxiFSM(cfg)
     assert mission.camera_guard("oblique_ego_view", 0., lane).action == action
     inputs = GameActions(lambda: True, cfg)
@@ -354,10 +361,10 @@ def test_latest_rear_view_passes_preflight_and_has_parking_exit():
     rows = list(replay(path, [8.8+i*.1 for i in range(12)]))
     assert not any(row["camera_misaligned"] for row in rows)
     assert [r["control_ready"] for r in rows[:3]] == [False, False, True]
-    assert rows[2]["state"] == "TAKE_ORDER" and rows[3]["action"] == "/cmenu"
+    assert rows[2]["state"] == "TAKE_ORDER" and rows[2]["action"] == "/cmenu"
     assert all(r["applied"] == [] for r in rows)
     assert 0 < rows[-1]["eligible_join_target"] <= 16
-    assert rows[-1]["state"] == "TAKE_ORDER"  # This recording contains no acceptance receipt.
+    assert rows[-1]["state"] == "DRIVE_TO_PICKUP"
 
 
 @pytest.mark.parametrize("failure", ["camera", "timeout", "fuel", "hp", "speed", "busy", "gap"])
@@ -372,11 +379,110 @@ def test_failed_preflight_requires_new_consecutive_samples(failure):
     out = mission.update(hud, None if failure == "speed" else 0, t,
                          camera_issue="oblique_ego_view" if failure == "camera" else None,
                          fresh=failure != "timeout", input_ready=failure != "busy")
+    if failure in ("camera", "fuel", "hp"):
+        assert mission.control_ready and out.action == "/cmenu"
+        return
     assert out.action != "/cmenu" and not mission.control_ready and mission.state == State.CALIBRATE
     for i in (1, 2, 3):
         if mission.control_ready:
             break
-        assert mission.update(HUD_ROUTE, 0, t+i*.1).action is None
+        action = mission.update(HUD_ROUTE, 0, t+i*.1).action
+        assert action == ("/cmenu" if mission.control_ready else None)
     assert mission.control_ready
     assert mission.update(HUD_ROUTE, 0, t+.4, fresh=False).action is None
     assert mission.state == State.CALIBRATE and not mission.control_ready
+
+
+def test_recorded_centered_lane_calibrates_in_three_good_frames():
+    from src.replay_parking import replay
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 01.55.17.20.DVR.mp4"
+    if not path.exists():
+        pytest.skip("Optional rear-view DVR unavailable")
+    rows = list(replay(path, [14.80, 14.85, 14.90]))
+    assert all(-.08 <= r["lane"] <= -.02 for r in rows)
+    assert [r["ready_frames"] for r in rows] == [1, 2, 3]
+    assert rows[-1]["state"] == "TAKE_ORDER"
+
+
+def test_latest_recording_small_lane_with_visible_flank():
+    from src.replay_parking import replay
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 03.06.38.24.DVR.mp4"
+    if not path.exists():
+        pytest.skip("Optional December 3 03:06 DVR unavailable")
+    rows = list(replay(path, [.30, .35, .40, .45], config=aligned_config()))
+    assert round(rows[2]["lane"], 2) == -.08
+    assert all(r["camera_issue"] == "oblique_ego_view" and not r["control_ready"]
+               and r["state"] == "CALIBRATE" and r["target"] == 0 for r in rows)
+
+
+def test_centered_calibration_waits_through_expired_interval():
+    from src.taxi_fsm import TaxiFSM, State
+    mission = TaxiFSM(aligned_config())
+    def tick(t, issue=None):
+        return mission.update(HUD_ROUTE, 0, t, camera_issue=issue, lane_offset=-.06)
+    assert tick(0, "oblique_ego_view").action == "camera_fine"
+    assert tick(.48).action is None and mission.ready_frames == 1
+    assert tick(.51, "oblique_ego_view").action is None and mission.ready_frames == 0
+    for i, t in enumerate((.58, .98, 1.4), 1):
+        assert tick(t).action == ("/cmenu" if i == 3 else None) and mission.ready_frames == i
+    assert mission.state == State.TAKE_ORDER
+
+
+def test_wide_centered_rear_needs_lamps_symmetry_and_road():
+    from src.corridor import third_person_issue
+    h, w = 200, 320
+    box = (88, 98, 232, 150)
+    road = np.ones((h, w), np.uint8)
+    image = np.zeros((h, w, 3), np.uint8)
+    image[110:126, 116:204] = 100
+    image[130:140, 101:124, 2] = image[130:140, 196:219, 2] = 160
+    assert third_person_issue(road, box, frame=image) is None
+    assert third_person_issue(road*0, box, frame=image) == "forward_pavement_unconfirmed"
+    image[130:140, 196:219] = 0
+    assert third_person_issue(road, box, frame=image) == "oblique_ego_view"
+
+
+@pytest.mark.parametrize("color,expected", [((255, 255, 255), "rear_lights_unconfirmed"),
+                                             ((10, 210, 245), "rear_lights_unconfirmed"),
+                                             ((12, 12, 100), None)])
+def test_normal_width_body_requires_red_lenses(color, expected):
+    from src.corridor import third_person_issue
+    road = np.ones((200, 320), np.uint8)
+    frame = np.zeros((200, 320, 3), np.uint8)
+    box = (100, 95, 220, 180)
+    frame[152:158, 109:134] = frame[152:158, 186:211] = color
+    frame[164:170, 140:180] = 255  # license plate
+    assert third_person_issue(road, box, frame=frame) == expected
+
+
+def test_front_view_in_0317_recording_cannot_take_order():
+    from src.replay_parking import replay
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 03.17.28.25.DVR.mp4"
+    if not path.exists():
+        pytest.skip("Optional December 3 front-view recording unavailable")
+    rows = list(replay(path, [6.75, 6.80, 6.85, 7.0], config=aligned_config()))
+    assert all(r["camera_issue"] == "rear_lights_unconfirmed" and r["ready_frames"] == 0
+               and r["state"] == "CALIBRATE" and r["action"] != "/cmenu" for r in rows)
+
+def test_stationary_start_0324_reads_all_gauges_and_calibrates():
+    from src.replay_parking import replay
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 03.25.31.26.DVR.mp4"
+    if not path.exists():
+        pytest.skip("Optional December 3 stationary-start recording unavailable")
+    rows = list(replay(path, [0., .1, .2, 1., 5., 10., 20., 29.]))
+    assert all(r["speed"] == 0 and not r["estimated"] and round(100*r["hp"]) == 87
+               and round(100*r["fuel"]) == 45 for r in rows)
+    assert [r["ready_frames"] for r in rows[:3]] == [1, 2, 3]
+    assert rows[2]["state"] == "TAKE_ORDER" and rows[2]["action"] == "/cmenu"
+
+
+def test_stationary_start_0335_background_changes_do_not_block_order():
+    from src.replay_parking import replay
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 03.35.43.27.DVR.mp4"
+    if not path.is_file():
+        pytest.skip("Optional 03:35 parking DVR unavailable")
+    rows = list(replay(path, [0., .1, .2, .7, 1.2, 1.3]))
+    assert [row["action"] for row in rows[:3]] == [None, None, "/cmenu"]
+    assert rows[2]["state"] == "TAKE_ORDER"
+    assert all(row["speed"] == 0 and row["camera_attempt"] == 0 for row in rows)
+    assert rows[-1]["target"] == 0 and not rows[-1]["has_route_line"]

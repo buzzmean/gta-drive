@@ -1,4 +1,12 @@
-from .corridor import Corridor, evaluate
+if __name__ == "__main__":
+    from .run_console import run_logged
+
+    def launch():
+        from .main_drive import main
+        main()
+
+    raise SystemExit(run_logged(launch))
+
 import argparse
 from contextlib import ExitStack
 from copy import copy
@@ -16,7 +24,7 @@ from .route_follower import RouteFollower
 from .speedometer import SpeedHistory, Speedometer
 from .config import DEFAULT_CONFIG, load_config, pixels
 from .game_input import InputWorker, MOUSE_TURNS
-from .hud_perception import HUDPerception
+from .hud_perception import HUDPerception, VitalFilter
 from .order_receipt import ScreenReceipts
 from .planner import TaxiPlanner, plan, red_signal
 from .taxi_fsm import Intent, TaxiFSM, State
@@ -66,14 +74,18 @@ def main(argv=None):
     if not 0 < args.fov < 180 or not 0 <= args.target_speed <= 500:
         parser.error("Check --fov and --target-speed")
     hud = Speedometer(args.speed_roi)
+    hud.warm_up()
     speeds = SpeedHistory()
     lane_missing_since = None
     ai = Perception(args.models, args.cpu, args.fov)
     route, roi = RouteFollower.load(args.route) if args.route else (None, None)
     if taxi:
         ai.camera_mode = cfg["camera"]["mode"]
+        ai.auto_align = cfg["camera"]["auto_align"]
+        ai.require_taillights = cfg["camera"]["require_taillights"]
         ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
         taxi_hud = HUDPerception(cfg)
+        vitals = VitalFilter()
         mission = TaxiFSM(cfg)
         receipts = ScreenReceipts(cfg["order_receipts"], hud.ocr) if cfg.get("order_receipts") else None
         planner = TaxiPlanner(cfg)
@@ -134,9 +146,11 @@ def main(argv=None):
             scene = ai.analyze(frame)
             model_time = monotonic()
             if taxi:
-                instruments = taxi_hud.read(frame, scene.objects, vehicle_hud=reading is not None,
+                raw_hud = taxi_hud.read(frame, scene.objects, vehicle_hud=reading is not None,
                                             find_pumps=mission.state == State.REFUEL or preview,
-                                            find_dialog=mission.state == State.TAKE_ORDER and mission.phase in ("confirm", "retry"))
+                                            find_dialog=mission.state == State.TAKE_ORDER)
+                hud_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
+                instruments = vitals.update(raw_hud, hud_time)
             track_route = route is not None and (preview or control.active)
             match = route.update(crop(frame, roi), reading) if track_route else None
             if preview:
@@ -181,7 +195,7 @@ def main(argv=None):
                     if not completed:
                         mission = snapshot
                         if mission.state == State.TAKE_ORDER:
-                            mission.phase_to("confirm", mission_time)
+                            mission.phase_to("open", mission_time)
                         mission.invalidate()
                         planner.reset()
                     if epoch != control.epoch:
@@ -212,7 +226,7 @@ def main(argv=None):
                     obj.distance <= cfg["driving"]["stop_distance_m"] and obj.name != "traffic light"
                     for obj in scene.objects)
                 if monotonic()-captured <= .6:
-                    issue = mission.vital_issue(instruments, captured)
+                    issue = mission.vital_issue(instruments, captured, reading)
                     if issue:
                         worker.cancelled.set()
                         mission.pause(issue)
@@ -220,7 +234,8 @@ def main(argv=None):
                         continue
                 event = None
                 if (receipts and pending is None and completed is None and monotonic()-captured <= .6
-                        and mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF)):
+                        and (mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF) or
+                             (mission.state == State.DRIVE_TO_PICKUP and mission_time-mission.since < 1.))):
                     event = receipts.read(frame, mission, mission_time, stopped=reading is not None and reading <= 1)
                 if monotonic()-captured > .6:
                     worker.cancelled.set()
@@ -230,13 +245,14 @@ def main(argv=None):
                                     frame_id=frame_id, model_time=model_time)
                     trace.emit(sample, "desired", reason="frame_timeout", target=0, steer=0,
                                state=mission.state.value, phase=mission.phase, control_ready=False, ready_frames=0,
-                               hp=instruments.health, fuel=instruments.fuel,
+                               hp=instruments.health, fuel=instruments.fuel, raw_hp=raw_hud.health, raw_fuel=raw_hud.fuel,
+                               ego_mask_xyxy=ai.ego_mask, calibrate_blockers=["frame_timeout"],
                                corridor={"state": "UNKNOWN", "reason": "stale", "candidates": []},
                                speed=speed, estimated=reading is None, nav=vars(instruments.nav))
                     control.submit(sample)
                     continue
                 worker.valid_until = captured + .6
-                if pending is not None and not turning and (scene.camera_issue or
+                if pending is not None and not turning and ((ai.auto_align and scene.camera_issue) or
                         (mission.state == State.TAKE_ORDER and not mission.stationary_hud(instruments, reading))):
                     worker.cancelled.set()
                     mission.invalidate()
@@ -254,8 +270,7 @@ def main(argv=None):
                 else:
                     fsm_speed = reading if reading is None or mission.state in (State.CALIBRATE, State.TAKE_ORDER) else speed
                     intent = mission.update(instruments, fsm_speed, mission_time, access_blocked=blocked,
-                                            on_road=planner.on_road(scene) and any(
-                                                evaluate(scene, d).state == Corridor.CONFIRMED for d in (0,-1,1)),
+                                            on_road=planner.on_road(scene),
                                             event=event, camera_issue=scene.camera_issue,
                                             vital_time=captured, input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
                                             lane_offset=scene.lane.lane_offset if scene.lane else None,
@@ -295,6 +310,9 @@ def main(argv=None):
                            nav=vars(instruments.nav), corridor=planner.diagnostics, state=mission.state.value,
                            phase=mission.phase, target=motion.target, steer=motion.steer, reason=motion.reason,
                            camera_mode=ai.camera_mode, control_ready=mission.control_ready,
+                           ego_mask_xyxy=ai.ego_mask, raw_hp=raw_hud.health, raw_fuel=raw_hud.fuel,
+                           calibrate_blockers=(["input_pending"] if intent.motion == "input_pending" else
+                                               mission.calibrate_blockers) if mission.state == State.CALIBRATE else [],
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames,
@@ -303,6 +321,8 @@ def main(argv=None):
                            visual_motion=scene.visual_motion, order_id=mission.order_id, action=intent.action)
                 control.submit(sample)
                 action = motion.action or intent.action
+                if pending is None and mission.state == State.CALIBRATE and worker.chat_open.is_set():
+                    action = "close_chat"
                 if action:
                     if action == "close_menu" and not instruments.dialog_open:
                         continue
@@ -329,7 +349,3 @@ def main(argv=None):
                 if match and match.arrived and reading == 0 and control.active:
                     print("arrived=True", flush=True)
                     break
-
-
-if __name__ == "__main__":
-    main()

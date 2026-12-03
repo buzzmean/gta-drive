@@ -33,10 +33,11 @@ def load_config(path=DEFAULT_CONFIG):
             raise ValueError("Invalid normalized point")
     safety = config.setdefault("supervision", {})
     for key, default in (("fuel_low_after_order", .25), ("fuel_critical", .10), ("hp_critical", .30),
-                         ("damage_drop", .18), ("damage_window_s", 2.), ("no_progress_s", 120.),
+                         ("damage_drop", .25), ("damage_window_s", 2.), ("no_progress_s", 120.),
                          ("critical_failures", 5), ("game_executables", ["gta_sa.exe", "amazing.exe", "amazing_game.exe"])):
         safety.setdefault(key, default)
-    if not (0 < safety["fuel_critical"] < safety["fuel_low_after_order"] <= 1
+    safety.setdefault("vital_frames", 5)
+    if not (type(safety["vital_frames"]) is int and safety["vital_frames"] >= 1 and 0 < safety["fuel_critical"] < safety["fuel_low_after_order"] <= 1
             and 0 < safety["hp_critical"] <= 1 and 0 < safety["damage_drop"] <= 1
             and safety["damage_window_s"] > 0 and safety["no_progress_s"] > 0
             and type(safety["critical_failures"]) is int and safety["critical_failures"] > 0
@@ -56,6 +57,10 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError("Invalid preflight settings")
     camera = config.setdefault("camera", {})
     camera.setdefault("mode", "third_person")
+    camera.setdefault("auto_align", False)
+    camera.setdefault("require_taillights", False)
+    if any(type(camera[key]) is not bool for key in ("auto_align", "require_taillights")):
+        raise ValueError("Camera switches must be booleans")
     left, top, right, bottom = camera.setdefault("ego_mask_xyxy", DEFAULT_EGO_MASK)
     if not (0 < left < .5 < right < 1 and .36 <= top < bottom <= 1):
         raise ValueError("Invalid camera ego_mask_xyxy")

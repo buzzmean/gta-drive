@@ -1,5 +1,7 @@
 """Read the numeric Amazing Online HUD with RapidOCR's ONNX recognizer."""
 import re
+import sys
+import traceback
 from collections import deque
 from statistics import median
 
@@ -42,8 +44,8 @@ class SpeedHistory:
 
 def default_roi(frame):
     h, w = frame.shape[:2]
-    x, y = int(.91 * w), int(.80 * h)
-    return x, y, max(1, round(.99 * w) - x), max(1, round(.92 * h) - y)
+    x, y = int(.88 * w), int(.824 * h)
+    return x, y, max(1, round(.98 * w) - x), max(1, round(.907 * h) - y)
 
 
 def digit_line(image):
@@ -58,7 +60,8 @@ def digit_line(image):
     white[colored] = closed[colored]
     _, labels, stats, _ = cv2.connectedComponentsWithStats(white)
     glyphs = [(i, y, h) for i, (x, y, w, h, area) in enumerate(stats[1:], 1)
-              if h >= 12 and w <= 1.4 * h and area >= 36]
+              if h >= 12 and .10*h <= w <= 1.4*h and area >= 36
+              and 0 < x and x+w < white.shape[1] and 0 < y and y+h < white.shape[0]]
     if not glyphs:
         return None
     _, top, height = max(glyphs, key=lambda g: g[2])
@@ -76,7 +79,21 @@ class Speedometer:
         self.roi = roi
         self.ocr = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
 
+    def warm_up(self):
+        # Exercise the actual recognizer before live control and its OCR deadline start.
+        line = np.full((64, 80), 255, np.uint8)
+        cv2.putText(line, "0", (20, 49), cv2.FONT_HERSHEY_SIMPLEX, 1.5, 0, 3)
+        self.ocr(line, use_det=False, use_cls=False, use_rec=True)
+
     def read(self, frame):
+        try:
+            return self._read(frame)
+        except Exception:
+            print("Speed OCR failed; retrying on the next frame.", file=sys.stderr, flush=True)
+            traceback.print_exc()
+            return None
+
+    def _read(self, frame):
         line = digit_line(crop(frame, self.roi or default_roi(frame)))
         if line is None:
             return None

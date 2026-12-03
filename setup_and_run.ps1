@@ -42,9 +42,6 @@ try {
             Move-Item -LiteralPath $tmp -Destination $dest -Force
         } finally { if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp } }
     }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        & .\.venv\Scripts\Activate.ps1
-        & py -m src.main_drive @driveArgs
-    } else { & $python -m src.main_drive @driveArgs }
+    & $python -u -m src.main_drive @driveArgs
     if ($LASTEXITCODE -ne 0) { throw "Driver exited with code $LASTEXITCODE" }
 } finally { Pop-Location }

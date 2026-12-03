@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+import cv2
 import numpy as np
 
 from .config import DEFAULT_EGO_MASK
@@ -38,19 +39,64 @@ def third_person_rows(height, mask):
     return min(int(.38*height), near-max(1, round(.12*height))), near
 
 
-def third_person_issue(road, box, mask=DEFAULT_EGO_MASK):
+def paired_tail_lights(frame, box):
+    """Match two separated red lenses, including unlit dark-red lenses at night."""
+    x1, y1, x2, y2 = box
+    crop = frame[max(0, y1):y2, max(0, x1):x2]
+    if not crop.size:
+        return False
+    body = cv2.resize(crop, (128, 80), interpolation=cv2.INTER_AREA)[36:76]
+    h, s, v = cv2.split(cv2.cvtColor(body, cv2.COLOR_BGR2HSV))
+    b, g, r = cv2.split(body.astype(np.float32))
+    red = (((h <= 9) | (h >= 170)) & (s >= 60) & (v >= 20)
+           & (r > 1.30*g) & (r > 1.22*b))
+    if red.mean() > .25:
+        return False
+    stats = cv2.connectedComponentsWithStats(red.astype(np.uint8))[2][1:]
+    lenses = [(x+w/2, y+h/2) for x, y, w, h, area in stats
+              if 10 <= area <= 400 and w >= 5 and w >= h and w <= 45]
+    return any(lx < 67 and rx > 64 and 39 <= rx-lx <= 112 and abs(ly-ry) <= 9
+               for lx, ly in lenses for rx, ry in lenses)
+
+
+def wide_rear_visible(frame, box):
+    """Corroborate a wide box using bilateral body texture and paired red lamps."""
+    if frame is None:
+        return False
+    x1, y1, x2, y2 = box
+    body = cv2.resize(frame[y1:y2, x1:x2], (64, 40), interpolation=cv2.INTER_AREA)
+    patch = body[6:35, 6:-6].astype(np.float32)
+    contrast = patch.std(axis=(0, 1)).mean()
+    if contrast < 10 or np.abs(patch-patch[:, ::-1]).mean() > .75*contrast:
+        return False
+    return paired_tail_lights(frame, box)
+
+
+def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_taillights=True):
     h, w = road.shape
     if box:
         x1, y1, x2, y2 = box
-        if x2-x1 > 2.5*(y2-y1) or abs((x1+x2)/2-w/2) > .12*w:
+        offset = abs((x1+x2)/2-w/2)/w
+        wide = x2-x1 > 2.5*(y2-y1)
+        if offset > .12 or (wide and not (
+                offset <= .06 and y2 >= .70*h and x2-x1 <= 3*(y2-y1)
+                and (not require_taillights or wide_rear_visible(frame, box)))):
             return "oblique_ego_view"
+    if require_taillights and frame is not None and (not box or not wide):
+        # Without a YOLO box allow for third-person camera perspective either
+        # side of the configured mask while still requiring both rear lenses.
+        body = box or (int((mask[0]-.10)*w), int(mask[1]*h),
+                       int((mask[2]+.10)*w), int(mask[3]*h))
+        if not paired_tail_lights(frame, body):
+            return "rear_lights_unconfirmed"
     far, near = third_person_rows(h, mask)
     front = road[far:near+1, int(.43*w):int(.57*w)]
     # Dark asphalt can split the centre stripe. Require a continuous parallel
     # strip above a shoulder as well as near pavement on that same side.
     left, roof, right, bottom = mask
     supported = False
-    for inner, outer in ((left+.035, left-.025), (right-.035, right+.025)):
+    for inner, outer in ((left+.035, left-.025), (right-.035, right+.025),
+                         (left-.025, left-.025), (right+.025, right+.025)):
         strip = road[far:near+1, int((inner-.025)*w):int((inner+.025)*w)]
         shoulder = road[int(roof*h):int(min(bottom, roof+.14)*h),
                         int((outer-.025)*w):int((outer+.025)*w)]
@@ -150,3 +196,22 @@ def _evaluate(scene, direction, shoulder_path):
     if bounded_rows < .6*(near-far+1):
         return Candidate(direction, Corridor.UNKNOWN, "boundaries_unseen")
     return Candidate(direction, Corridor.CONFIRMED, "continuous_width_and_margin")
+
+def forward_candidate(scene, direction, route_exit=False):
+    """Sample visible pavement above the configured body mask."""
+    road = scene.drivable_area
+    h, w = road.shape
+    roof = scene.ego_mask[1]
+    center = .5 + direction*.19
+    left, right = center-.095, center+.095
+    for obj in scene.objects:
+        x, y, width, height = obj.box
+        if (obj.name != "traffic light" and y/h < .82 and (y+height)/h >= roof-.12
+                and x/w < right and (x+width)/w > left):
+            return Candidate(direction, Corridor.BLOCKED, obj.name)
+    visible = road[int((roof-.12)*h):int(roof*h), int(left*w):int(right*w)]
+    if visible.size and visible.mean() >= .30:
+        return Candidate(direction, Corridor.CONFIRMED, "visible_asphalt")
+    if route_exit and direction == 0:
+        return Candidate(direction, Corridor.CONFIRMED, "gps_exit")
+    return Candidate(direction, Corridor.UNKNOWN, "pavement_unseen")

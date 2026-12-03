@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .corridor import Corridor, evaluate, visible_road_rows
+from .corridor import Corridor, evaluate, forward_candidate, visible_road_rows
 from .control import STEER_DEAD_ZONE
 
 
@@ -69,6 +69,7 @@ class Motion:
 
 class TaxiPlanner:
     def __init__(self, config):
+        self.auto_align = config["camera"]["auto_align"]
         self.d = config["driving"]
         self.reset()
 
@@ -116,7 +117,9 @@ class TaxiPlanner:
 
     def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True,
                speed_estimated=False, throttle_applied=False):
-        candidates = [evaluate(scene, direction) for direction in (0, -1, 1)]
+        route_exit = intent.motion == "join_road" and hud.nav.has_route_line and hud.nav.gps_angle is not None
+        candidates = [(evaluate(scene, d) if self.auto_align else forward_candidate(scene, d, route_exit))
+                      for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
                                 failed=sorted(self.failed), reason="pending")
@@ -130,7 +133,7 @@ class TaxiPlanner:
         if intent.motion in ("low_hp", "damage_stop", "fuel_critical", "fuel_low_after_order",
                              "window_lost", "stuck_unrecoverable", "no_progress_timeout", "camera_align", "camera_misaligned", "input_pending", "calibrate"):
             return stop(intent.motion)
-        if scene.camera_misaligned and intent.motion != "stop":
+        if self.auto_align and scene.camera_misaligned and intent.motion != "stop":
             return stop("camera_misaligned")
         if intent.motion == "stop" or speed is None:
             return stop("mission_stop" if intent.motion == "stop" else "ocr_timeout")
@@ -154,7 +157,7 @@ class TaxiPlanner:
             desired = 2*intent.pump_x-1
         elif nav.has_route_line and nav.gps_angle is not None:
             desired = nav.gps_angle
-        elif intent.motion == "drive" and nav.gps_angle is None:
+        elif self.auto_align and intent.motion == "drive" and nav.gps_angle is None:
             return stop("gps_lost")
 
         # A failed corridor remains excluded through missing observations,
@@ -199,6 +202,8 @@ class TaxiPlanner:
         route_side = int(np.sign(desired))
         if fork and route_side in available and (self.choice == 0 or self.choice not in available):
             available.intersection_update({route_side})
+        if not self.auto_align and 0 in available and not fork and intent.motion == "drive":
+            self.choice = 0
         if self.choice not in available:
             preferred = 0 if 0 in available else min(available, key=lambda d: (abs(d-desired), d))
             if self.pending != preferred:
@@ -208,7 +213,7 @@ class TaxiPlanner:
                 self.stall_since = None
             self.choice = None
             self.confirmations += 1
-            if self.confirmations < 3:
+            if self.auto_align and self.confirmations < 3:
                 self.diagnostics["reason"] = "confirming_exit"
                 return Motion(reason="confirming_exit")
             self.choice = preferred
@@ -216,7 +221,7 @@ class TaxiPlanner:
         direction = self.choice
         steer = direction*.65
         reason = "join_road"
-        target = min(self.d["yard_speed"], 12 if direction else 16)
+        target = min(self.d["yard_speed"], 14 if direction else 16)
         if intent.motion == "uturn":
             reason, target = "uturn_forward", 12
         elif intent.motion == "pump":
@@ -231,6 +236,9 @@ class TaxiPlanner:
                 steer = float(np.clip(steer, -.25, .25))
                 severity = abs(scene.lane.lane_offset) if abs(scene.lane.lane_offset) > .35 else 0.
                 target = min(60., self.d["max_speed"])*(1-self.d["turn_slowdown"]*max(severity, .5 if branch else 0))
+        if not self.auto_align and direction == 0 and intent.motion in ("join_road", "drive") and (intent.motion == "join_road" or scene.lane is None):
+            steer = float(np.clip(.4*desired, -.35, .35)) if nav.has_route_line else (
+                float(np.clip(scene.lane.lane_offset, -.35, .35)) if scene.lane else 0.)
         if not nav.has_route_line:
             target = min(target, self.d["yard_speed"])
         if nav.near_checkpoint:

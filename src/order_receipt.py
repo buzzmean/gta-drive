@@ -50,7 +50,12 @@ class ScreenReceipts:
                     self.bound = (identifier, mission.order_id+1)
                     self.bound_at = now
                     self.seen.add(identifier)
-            elif self.bound != (identifier, mission.order_id):
+            elif (mission.state == State.DRIVE_TO_PICKUP and now-mission.since <= 1.
+                  and previous == token and identifier not in self.seen):
+                # GPS can confirm the order one frame before its text is stable.
+                self.bound = (identifier, mission.order_id)
+                self.seen.add(identifier)
+            elif mission.state != State.DRIVE_TO_PICKUP and self.bound != (identifier, mission.order_id):
                 self.seen.add(identifier)
             return None
         expected = ((stage == "picked_up" and mission.state == State.PICKUP)

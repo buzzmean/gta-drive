@@ -57,6 +57,8 @@ class GameActions:
         self.allowed = allowed
         self.cfg = config
         self.menu_keyboard = ScanKeyboard()
+        self.chat_open = Event()
+        self.cleanup_allowed = allowed
 
     def _check(self):
         if not self.allowed():
@@ -77,25 +79,42 @@ class GameActions:
         if SendInput(1, ctypes.byref(event), ctypes.sizeof(event)) != 1:
             raise OSError("Menu SendInput failed")
 
-    def _key(self, scan, unicode=False):
+    def _key(self, scan, *, on_down=None, unicode=False):
         from pynput._util.win32 import INPUT, KEYBDINPUT
         self._check()
         event = INPUT(type=INPUT.KEYBOARD)
+        event.value.ki.wVk = 0
         event.value.ki.wScan = scan
         event.value.ki.dwFlags = KEYBDINPUT.UNICODE if unicode else KEYBDINPUT.SCANCODE
         self._send(event)
         try:
-            self._hold(self.cfg["timing"]["key_hold"])
+            if on_down is not None:
+                on_down()
+            if not unicode:
+                self._hold(self.cfg["timing"]["key_hold"])
         finally:
             event.value.ki.dwFlags |= KEYBDINPUT.KEYUP
             self._send(event)
 
     def send_chat_command(self, cmd):
-        self._key(0x40)  # F6
-        sleep(self.cfg["timing"]["chat_open"])
-        for ch in cmd:
-            self._key(ord(ch), unicode=True)
-        self._key(0x1C)
+        try:
+            self._key(0x40, on_down=self.chat_open.set)  # F6
+            self._hold(self.cfg["timing"]["chat_open"])
+            units = cmd.encode("utf-16-le")
+            for i in range(0, len(units), 2):
+                self._key(int.from_bytes(units[i:i+2], "little"), unicode=True)
+            self._key(0x1C, on_down=self.chat_open.clear)  # Enter submits and closes chat.
+        finally:
+            self.close_owned_chat()
+
+    def close_owned_chat(self):
+        if self.chat_open.is_set() and self.cleanup_allowed():
+            self.menu_keyboard.send("esc", True)
+            try:
+                sleep(self.cfg["timing"]["key_hold"])
+            finally:
+                self.menu_keyboard.send("esc", False)
+            self.chat_open.clear()
 
     def tap_menu(self, key, hold=None):
         self._check()
@@ -193,6 +212,7 @@ class InputWorker:
         self.closing = Event()
         self.cancelled = Event()
         self.end_turn = Event()
+        self.chat_open = Event()
         self.pending = None
         self.valid_until = 0.
 
@@ -211,7 +231,15 @@ class InputWorker:
             try:
                 if not allowed():
                     raise ActionCancelled()
-                GameActions(allowed, self.config).execute(action, frame, origin)
+                actions = GameActions(allowed, self.config)
+                actions.chat_open = self.chat_open
+                actions.cleanup_allowed = lambda: self.control.window is None or self.control.window.focused()
+                if self.chat_open.is_set():
+                    actions.close_owned_chat()
+                    if self.chat_open.is_set():
+                        raise ActionCancelled()
+                if action != "close_chat":
+                    actions.execute(action, frame, origin)
                 return True
             except OSError as exc:
                 print(f'Input failed: {exc}', flush=True)

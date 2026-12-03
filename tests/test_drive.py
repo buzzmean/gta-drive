@@ -273,3 +273,17 @@ def test_downloaded_graphs_cpu():
     assert scene.provider == "CPU" and scene.milliseconds > 0
     assert scene.drivable_area.shape == scene.lane_lines.shape == frame.shape[:2]
     assert overlay(frame, scene).shape == frame.shape
+
+
+def test_speed_ocr_warmup_and_recovery_after_inference_error(monkeypatch, capsys):
+    engine = Mock(side_effect=[([["0", .99]], None), RuntimeError("recognizer error"),
+                               ([["0", .99]], None)])
+    monkeypatch.setattr("src.speedometer.RapidOCR", lambda **kwargs: engine)
+    meter = Speedometer((0, 0, 80, 64))
+    frame = np.zeros((64, 80, 3), np.uint8)
+    cv2.putText(frame, "0", (20, 49), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255,)*3, 3)
+    meter.warm_up()
+    assert engine.call_count == 1
+    assert meter.read(frame) is None
+    assert "RuntimeError: recognizer error" in capsys.readouterr().err
+    assert meter.read(frame) == 0

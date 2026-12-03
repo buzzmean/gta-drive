@@ -62,6 +62,7 @@ class TaxiFSM:
         self.uturn_after = 0.
         self.order_line_seen = False
         self.order_id = 0
+        self.personal_work_attempted = False
         self.stopped = False
         self.safety = config["supervision"]
         self.hp_samples = deque()
@@ -156,7 +157,8 @@ class TaxiFSM:
     @property
     def order_menu_active(self):
         return self.state == State.TAKE_ORDER and self.phase in (
-            "select_delivery", "start_delivery", "confirm", "retry")
+            "select_delivery", "start_delivery", "confirm", "retry",
+            "personal_work_wait", "personal_work_closed")
 
     def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready, near_axis=False):
         blockers = []
@@ -408,9 +410,27 @@ class TaxiFSM:
                 self.order_line_seen = hud.nav.has_route_line
                 return self.phase_to("select_delivery", now, "/cmenu")
             if self.phase == "select_delivery" and age >= self.t["menu_step_delay"]:
-                return self.phase_to("start_delivery", now, "select_delivery")
+                if hud.menu_kind == "taxi":
+                    if hud.personal_work is False:
+                        if self.personal_work_attempted:
+                            return self.pause("personal_work_unconfirmed")
+                        self.personal_work_attempted = True
+                        return self.phase_to("personal_work_wait", now, "select_personal_work")
+                    return self.phase_to("start_delivery", now, "select_delivery")
+                if age >= self.t["order_retry"]:
+                    return self.pause("taxi_menu_unconfirmed")
+            if self.phase in ("personal_work_wait", "personal_work_closed") and age >= self.t["menu_step_delay"]:
+                if not hud.dialog_open:
+                    return self.phase_to("select_delivery", now, "/cmenu")
+                if hud.menu_kind == "taxi" and self.phase == "personal_work_wait":
+                    return self.phase_to("personal_work_closed", now, "close_menu")
+                if age >= self.t["order_retry"]:
+                    return self.pause("personal_work_confirmation_required")
             if self.phase == "start_delivery" and age >= self.t["menu_step_delay"]:
-                return self.phase_to("confirm", now, "menu_enter")
+                if hud.menu_kind == "delivery_start":
+                    return self.phase_to("confirm", now, "menu_enter")
+                if age >= self.t["order_retry"]:
+                    return self.pause("delivery_start_unconfirmed")
             if self.phase == "confirm" and age >= self.t["order_retry"]:
                 return self.phase_to("retry", now, "close_menu" if hud.dialog_open else None)
             return Intent()
@@ -476,7 +496,11 @@ class TaxiFSM:
     def expected_observation(self):
         return {"verify_exit": "person_and_vehicle_hud_absent", "walk_to_recipient": "paid",
                 "return_to_car": "own_car_near", "verify_seated": "vehicle_hud_restored",
-                "deliver": "paid", "confirm": "order_accepted"}.get(
+                "deliver": "paid", "confirm": "order_accepted",
+                "select_delivery": "taxi_menu_and_personal_work_state",
+                "start_delivery": "delivery_start_button",
+                "personal_work_wait": "personal_work_result",
+                "personal_work_closed": "menu_closed"}.get(
                     self.phase, "picked_up" if self.state == State.PICKUP else None)
 
     def transition_reason(self, state, phase, event, intent):

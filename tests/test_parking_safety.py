@@ -480,7 +480,10 @@ def test_latest_rear_view_passes_preflight_and_has_parking_exit():
     assert rows[2]["state"] == "TAKE_ORDER" and rows[2]["action"] == "/cmenu"
     assert all(r["applied"] == [] for r in rows)
     assert 0 < rows[-1]["eligible_join_target"] <= 16
-    assert rows[-1]["state"] == "DRIVE_TO_PICKUP"
+    # This segment contains a rear camera view, not the order-taking menus.
+    # A recorded GPS line cannot stand in for the missing Start interaction.
+    assert rows[-1]["state"] == "TAKE_ORDER"
+    assert not any(r["action"] in ("select_delivery", "menu_enter") for r in rows)
 
 
 @pytest.mark.parametrize("failure", ["camera", "timeout", "fuel", "hp", "speed", "busy", "gap"])

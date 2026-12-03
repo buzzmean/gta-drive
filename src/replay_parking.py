@@ -92,7 +92,7 @@ def replay(path, times=None, *, config=None):
                             taxi_state=mission.state.value, stall_recovery=motion.stall_recovery, rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until)
             keys, reason = drive_decision(sample, t, epoch)
             applied_throttle = "w" in keys
-            yield dict(destination=vars(hud.destination) if hud.destination else None, foot=vars(hud.foot),
+            yield dict(menu_kind=hud.menu_kind, personal_work=hud.personal_work, destination=vars(hud.destination) if hud.destination else None, foot=vars(hud.foot),
                        receipt=vars(event) if event else None, paid_orders=mission.paid_orders, hp=hud.health, fuel=hud.fuel, ready_frames=mission.ready_frames, lane=scene.lane.lane_offset if scene.lane else None, control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
                        model_age_ms=(monotonic()-model_time)*1000, speed=speed, estimated=speeds.last_valid != t,
                        gps_angle=hud.nav.gps_angle, has_route_line=hud.nav.has_route_line,

@@ -200,6 +200,11 @@ class GameActions:
         elif action == "select_delivery":
             self.tap_menu("down")
             self.tap_menu("enter")
+        elif action == "select_personal_work":
+            for _ in range(4):
+                self.tap_menu("down")
+                self._hold(self.cfg["timing"]["down_interval"])
+            self.tap_menu("enter")
         elif action == "nearest_places":
             self.nearest_places()
         else:

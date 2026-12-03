@@ -218,6 +218,28 @@ class HUD:
     dialog_open: bool = False
     destination: Destination | None = None
     foot: FootView = FootView()
+    menu_kind: str | None = None
+    personal_work: bool | None = None
+
+
+def taxi_menu_observation(frame):
+    """Recognize controls before allowing Enter, including personal-work state."""
+    image = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    def score(name, rect):
+        x1, y1, x2, y2 = rect
+        return float(cv2.matchTemplate(gray[y1:y2, x1:x2], hud_template(name),
+                                       cv2.TM_CCOEFF_NORMED).max())
+    if (score('taxi_menu_title.png', (205, 35, 435, 140)) >= .85
+            and np.mean(gray[160:270, 260:380] <= 85) >= .65):
+        start = score('personal_work_start.png', (240, 160, 400, 190))
+        stop = score('personal_work_stop.png', (240, 160, 400, 190))
+        active = (stop > start) if max(start, stop) >= .88 and abs(stop-start) >= .05 else None
+        return 'taxi', active
+    if (score('delivery_title.png', (220, 110, 420, 180)) >= .85
+            and score('delivery_begin.png', (240, 200, 330, 240)) >= .85):
+        return 'delivery_start', None
+    return None, None
 
 
 def central_dialog_visible(frame):
@@ -362,7 +384,9 @@ class HUDPerception:
                 hp = fuel = None
             else:
                 hp, fuel = hp or None, fuel or None
+        kind, personal_work = taxi_menu_observation(frame) if find_dialog else (None, None)
         return HUD(hp, fuel, self.nav.analyze(minimap),
                    self.pumps(frame, objects) if find_pumps else (),
                    self.available_order(frame) if find_orders else None,
-                   find_dialog and central_dialog_visible(frame))
+                   bool(kind) or (find_dialog and central_dialog_visible(frame)),
+                   menu_kind=kind, personal_work=personal_work)

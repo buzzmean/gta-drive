@@ -21,6 +21,8 @@ def config():
 
 
 IDLE = HUD(.9, .8, Navigation())
+TAXI_MENU = replace(IDLE, dialog_open=True, menu_kind="taxi", personal_work=True)
+DELIVERY_MENU = replace(IDLE, dialog_open=True, menu_kind="delivery_start")
 ROAD = replace(IDLE, nav=Navigation(.25, .1, has_route_line=True))
 ZONE = replace(IDLE, nav=Navigation(0, 0, True, True), destination=Destination("sender", .5, 3))
 RECIPIENT = replace(ZONE, destination=Destination("recipient", .5, 2))
@@ -38,9 +40,9 @@ def test_complete_order(config):
     f = calibrated(config)
     assert f.phase == "select_delivery"
     assert f.update(IDLE, 0, .39).action is None
-    assert f.update(IDLE, 0, .4).action == "select_delivery"
+    assert f.update(TAXI_MENU, 0, .4).action == "select_delivery"
     assert f.update(IDLE, 0, .79).action is None
-    assert f.update(IDLE, 0, .8).action == "menu_enter"
+    assert f.update(DELIVERY_MENU, 0, .8).action == "menu_enter"
     f.update(ROAD, 0, 3, accepted=True)
     assert f.state == State.DRIVE_TO_PICKUP
     assert f.update(ROAD, 40, 4).motion == "join_road"
@@ -67,8 +69,8 @@ def test_missing_delivery_route_closes_only_visible_menu(config, dialog_open):
     initial = replace(IDLE, dialog_open=dialog_open)
     f = calibrated(config)
     f.update(initial, 0, 0)
-    assert f.update(initial, 0, 1).action == "select_delivery"
-    assert f.update(initial, 0, 2).action == "menu_enter"
+    assert f.update(TAXI_MENU, 0, 1).action == "select_delivery"
+    assert f.update(DELIVERY_MENU, 0, 2).action == "menu_enter"
     timeout = 2 + config["timing"]["order_retry"]
     assert f.update(initial, 0, timeout-.01).action is None
     assert f.update(initial, 0, timeout).action == ("close_menu" if dialog_open else None)
@@ -82,8 +84,8 @@ def test_same_gps_immediately_confirms_delivery(config, angle):
     hud = replace(ROAD, nav=Navigation(angle, has_route_line=True), dialog_open=True)
     f = calibrated(config)
     f.update(hud, 0, 0)
-    f.update(hud, 0, 1)
-    assert f.update(hud, 0, 2).action == "menu_enter"
+    f.update(replace(hud, menu_kind="taxi"), 0, 1)
+    assert f.update(replace(hud, menu_kind="delivery_start"), 0, 2).action == "menu_enter"
     assert f.update(hud, 0, 2.001).action is None
     assert f.state == State.TAKE_ORDER
     assert f.update(replace(hud, dialog_open=False), 0, 2.01, accepted=True) == Intent("join_road")
@@ -154,7 +156,7 @@ def test_real_taxi_phone_menu_is_detected_and_camera_is_not_restarted(config):
     frame = cv2.imread(str(Path(__file__).parent / "fixtures/taxi_menu_0625.jpg"))
     assert central_dialog_visible(frame)
     assert not central_dialog_visible(frame*0)
-    menu = replace(IDLE, dialog_open=True)
+    menu = TAXI_MENU
     f = calibrated(config)
     f.enter(State.TAKE_ORDER, 0)
     first = f.update(IDLE, 0, 1)
@@ -162,7 +164,7 @@ def test_real_taxi_phone_menu_is_detected_and_camera_is_not_restarted(config):
     assert f.order_menu_active
     step = config["timing"]["menu_step_delay"]
     assert f.update(menu, 0, 1+step+.01, camera_issue="rear_lights_unconfirmed").action == "select_delivery"
-    assert f.update(menu, 0, 1+2*step+.02, camera_issue="rear_lights_unconfirmed").action == "menu_enter"
+    assert f.update(DELIVERY_MENU, 0, 1+2*step+.02, camera_issue="rear_lights_unconfirmed").action == "menu_enter"
     assert f.state == State.TAKE_ORDER and f.camera_attempts == 0
     # A closed menu exposes the real scene: a bad camera still vetoes movement.
     out = f.update(ROAD, 0, 2.5, camera_issue="oblique_ego_view", accepted=True)
@@ -691,8 +693,8 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     meter.ocr.side_effect = lambda *a, **kw: ([["Заказ №123 принят", .99]], 0) if "menu_enter" in issued else ([], 0)
     monkeypatch.setattr(drive, "Speedometer", lambda *args: meter)
     sensors = Mock()
-    sensors.read.side_effect = lambda *a, **kw: (ROAD if "menu_enter" in issued
-                                                else replace(IDLE, dialog_open="/cmenu" in issued))
+    sensors.read.side_effect = lambda *a, **kw: (ROAD if "menu_enter" in issued else
+        DELIVERY_MENU if "select_delivery" in issued else TAXI_MENU if "/cmenu" in issued else IDLE)
     monkeypatch.setattr(drive, "HUDPerception", lambda cfg: sensors)
     driver = SimpleNamespace(active=True, emergency=False, done=Mock(), epoch=0,
                              gamepad=None, submit=Mock(side_effect=samples.append), observe_speed=Mock(),
@@ -813,6 +815,66 @@ def test_delivery_selects_second_item_without_click(config):
     assert macros.tap_menu.call_args_list == [call("down"), call("enter")]
 
 
+def test_personal_work_selects_fifth_item_and_is_cancellable(config):
+    macros = GameActions(lambda: True, config)
+    macros.tap_menu, macros._hold = Mock(), Mock()
+    macros.execute("select_personal_work", None, None)
+    assert macros.tap_menu.call_args_list == [call("down")]*4 + [call("enter")]
+    macros.tap_menu.reset_mock()
+    macros._hold.side_effect = ActionCancelled()
+    with pytest.raises(ActionCancelled):
+        macros.execute("select_personal_work", None, None)
+    assert macros.tap_menu.call_args_list == [call("down")]
+
+
+@pytest.mark.parametrize("fixture,kind,working", [
+    ("taxi_menu_0625.jpg", "taxi", False),
+    ("taxi_personal_active_0450.jpg", "taxi", True),
+    ("delivery_start_0450.jpg", "delivery_start", None),
+    ("camera_rear_parking_0609.jpg", None, None),
+])
+def test_actual_personal_vehicle_menu_states(fixture, kind, working):
+    from pathlib import Path
+    from src.hud_perception import taxi_menu_observation
+    image = cv2.imread(str(Path(__file__).parent / "fixtures" / fixture))
+    for frame in (image, cv2.resize(image, (1280, 720))):
+        assert taxi_menu_observation(frame) == (kind, working)
+
+
+def test_personal_work_is_enabled_once_and_visually_confirmed(config):
+    f = calibrated(config)
+    off = replace(TAXI_MENU, personal_work=False)
+    assert f.update(off, 0, .5).action == "select_personal_work"
+    assert f.order_id == 0 and f.order_menu_active
+    assert f.update(IDLE, 0, 1).action == "/cmenu"
+    assert f.update(TAXI_MENU, 0, 1.5).action == "select_delivery"
+    assert f.update(IDLE, 0, 2).action is None  # absence is not a Start button
+    assert f.update(DELIVERY_MENU, 0, 2.1).action == "menu_enter"
+    assert f.update(ROAD, 0, 2.2, accepted=True).motion == "join_road"
+    assert f.order_id == 1 and f.state == State.DRIVE_TO_PICKUP
+
+
+def test_personal_work_does_not_repeat_when_activation_failed(config):
+    f = calibrated(config)
+    off = replace(TAXI_MENU, personal_work=False)
+    assert f.update(off, 0, .5).action == "select_personal_work"
+    assert f.update(off, 0, 1).action == "close_menu"
+    assert f.update(IDLE, 0, 1.5).action == "/cmenu"
+    result = f.update(off, 0, 2)
+    assert result.motion == "personal_work_unconfirmed" and result.action is None
+    assert f.state == State.PAUSED
+
+
+def test_delivery_refusal_never_sends_enter_to_closed_game(config):
+    f = calibrated(config)
+    assert f.update(TAXI_MENU, 0, .5).action == "select_delivery"
+    for t in (.9, 1., 2., 4.):
+        assert f.update(IDLE, 0, t).action is None
+    result = f.update(IDLE, 0, .5+config["timing"]["order_retry"])
+    assert result.motion == "delivery_start_unconfirmed" and result.action is None
+    assert f.order_id == 0 and f.state == State.PAUSED
+
+
 def test_chat_wire_packets_ignore_layout(config, monkeypatch):
     chat = GameActions(lambda: True, config)
     packets = []
@@ -892,8 +954,8 @@ def test_full_delivery_using_minimap_without_receipts(config):
     f = TaxiFSM(config)
     for i, expected in enumerate([None, None, "/cmenu"]):
         assert f.update(IDLE, 0, i*.1).action == expected
-    assert f.update(IDLE, 0, .7).action == "select_delivery"
-    assert f.update(IDLE, 0, 1.2).action == "menu_enter"
+    assert f.update(TAXI_MENU, 0, .7).action == "select_delivery"
+    assert f.update(DELIVERY_MENU, 0, 1.2).action == "menu_enter"
     assert f.update(ROAD, 0, 1.3).motion == "join_road"
     f.update(ZONE, 12, 2.)
     assert f.state == State.DRIVE_TO_PICKUP
@@ -925,7 +987,9 @@ def test_disabled_refuel_takes_delivery_at_normal_reserve(config, fuel):
     assert config["refuel"]["enabled"] is False
     f = TaxiFSM(config)
     idle, route = replace(IDLE, fuel=fuel), replace(ROAD, fuel=fuel)
-    actions = [f.update(idle, 0, t).action for t in (0., .1, .2, .7, 1.2)]
+    actions = [f.update(idle, 0, t).action for t in (0., .1, .2)]
+    actions += [f.update(replace(TAXI_MENU, fuel=fuel), 0, .7).action,
+                f.update(replace(DELIVERY_MENU, fuel=fuel), 0, 1.2).action]
     assert actions == [None, None, "/cmenu", "select_delivery", "menu_enter"]
     assert f.state == State.TAKE_ORDER
     intent = f.update(route, 0, 1.3)

@@ -81,7 +81,9 @@ def test_manual_delivery_dvr_0450():
     path = DVR / "Desktop 2026.12.03 - 04.50.00.33.mp4"
     if not path.exists():
         pytest.skip("Manual delivery reference unavailable")
-    times = [0, .1, .2, .7, 1.2, 3.8, 4, 4.2, 10, 10.2, 10.4,
+    # Include the actual menus: the old sample set skipped them and implicitly
+    # depended on blind timed Down/Enter commands against closed game frames.
+    times = [0, .1, .2, .7, 1.2, 2, 2.5, 3.2, 3.5, 3.8, 4, 4.2, 10, 10.2, 10.4,
              123, 124.5, 125, 125.6, 125.8, 126, 185, 188, 189.3]
     times.extend(189.8+i*.1 for i in range(57))
     # The manual recording supplies its own camera moves. This regression
@@ -100,7 +102,7 @@ def test_manual_delivery_dvr_0450():
     assert rows[-1]["paid_orders"] == 1 and all(r["state"] != "PAUSED" for r in rows)
 
 
-def test_highway_dvr_044108_does_not_authorize_an_exit():
+def test_highway_dvr_044108_does_not_authorize_an_exit(monkeypatch):
     path = DVR / "Desktop 2026.12.03 - 04.41.08.32.DVR.mp4"
     if not path.exists():
         pytest.skip("04:40:37 incident DVR unavailable")
@@ -109,6 +111,15 @@ def test_highway_dvr_044108_does_not_authorize_an_exit():
     # tests receipts and the delivery stages independently of camera actuation.
     cfg = load_config()
     cfg["camera"]["auto_align"] = False
+    # This clip starts on the road after order-taking. Restore the incident's
+    # DRIVE_TO_PICKUP context; do not simulate menu acceptance on road pixels.
+    def incident_mission(config):
+        mission = TaxiFSM(config)
+        mission.order_id = 1
+        mission.control_ready = True
+        mission.enter(State.DRIVE_TO_PICKUP, times[0], "JOIN_ROAD")
+        return mission
+    monkeypatch.setattr("src.replay_parking.TaxiFSM", incident_mission)
     rows = list(replay(path, times, config=cfg))
     assert any(r["state"] == "DRIVE_TO_PICKUP" for r in rows)
     assert all(r["state"] != "PICKUP" and r["action"] != "exit_enter"

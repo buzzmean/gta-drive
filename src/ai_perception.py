@@ -363,7 +363,7 @@ class Perception:
         rear_confirmed = bool(self.auto_align and self.require_taillights and issue is None)
         axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
         aspect = ((observed_body[2]-observed_body[0])/max(1,observed_body[3]-observed_body[1])
-                  if observed_body is not None else None)
+                  if observed_body is not None and getattr(observed_body,"complete_silhouette",True) else None)
         front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
         low_pitch = bool(aspect is not None and aspect > self.max_body_aspect
                          and front.size and front.mean() < .15)

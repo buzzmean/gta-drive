@@ -140,52 +140,79 @@ def wide_rear_visible(frame, box):
     return paired_tail_lights(frame, box)
 
 
-def rear_body_profile(frame):
-    """Signed silhouette offset for the current dark vehicle profile.
+class BodyBounds(tuple):
+    """Image bounds with provenance: a paint patch is not a full silhouette."""
+    def __new__(cls, coordinates, *, complete_silhouette=True):
+        value = super().__new__(cls, coordinates)
+        value.complete_silhouette = complete_silhouette
+        return value
 
-    Rear lamps establish front/back separately. Several value thresholds keep
-    dark road connected to the body at night from becoming a vehicle outline.
-    An ambiguous/missing outline is unknown, never an aligned observation.
-    This profile is intentionally not an orientation classifier for every car.
+
+def rear_body_profile(frame):
+    """Measure a stable dark OR light body, independently of rear orientation.
+
+    Bright paint may join a similarly coloured kerb through a narrow bridge.
+    Its axis is the median of densely occupied body rows, not the extrema of
+    that entire component. Both polarities require agreement across cuts.
+    Lamps/front/side evidence remains a separate mandatory camera check.
     """
     image = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
     value = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 2]
-    # Exposure changes move the whole body beyond a fixed V threshold. Split
-    # its local histogram instead; retain only a shape stable across cuts.
     split,_ = cv2.threshold(value[113:227,168:322],0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
-    adaptive = [round(split*gain) for gain in (.90,1.,1.10)]
-    thresholds = sorted({20,25,30,40,55,70,*[max(8,min(180,x)) for x in adaptive]})
-    offsets = []
-    boxes = []
-    for threshold in thresholds:
-        dark = (value < threshold).astype(np.uint8)
-        dark[:81] = dark[248:] = 0
-        dark[:, :120] = dark[:, 360:] = 0
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
-        votes = np.bincount(labels[145:190, 222:258].ravel(), minlength=count)
-        votes[0] = 0
-        selected = int(votes.argmax())
-        x, y, width, height, area = stats[selected]
-        if (votes[selected] <= 100 or not 120 < x < x+width < 360
-                or not 81 < y < y+height < 248 or not 40 < width < 190
-                or not 35 < height < 145 or area <= .35*width*height):
-            continue
-        offsets.append((x+width/2-240)/480)
-        boxes.append((int(x),int(y),int(x+width),int(y+height)))
-    # One threshold can isolate a headrest/roof instead of the full body.
-    if len(boxes) < 2:
-        return None, None
+    dark_cuts = sorted({20,25,30,40,55,70,*[max(8,min(180,round(split*g))) for g in (.9,1.,1.1)]})
+    light_cuts = sorted({160,170,180,190,200,210,
+                         *[int(x) for x in np.percentile(value[113:227,168:322],(65,68,71,74,77,80,83))],
+                         *[max(90,min(230,round(split+d))) for d in (20,35,50,65)]})
     def overlap(a,b):
         intersection = max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
         union = (a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-intersection
         return intersection/max(1,union)
-    groups = [[i for i,b in enumerate(boxes) if overlap(anchor,b) >= .80] for anchor in boxes]
-    stable = max(groups,key=len)
-    if len(stable) < 2:
-        return None,None
-    box = tuple(np.median(np.asarray([boxes[i] for i in stable]),axis=0))
-    h,w = frame.shape[:2]
-    return float(np.median([offsets[i] for i in stable])), tuple(round(v*scale) for v,scale in zip(box,(w/480,h/270,w/480,h/270)))
+    for bright, thresholds in ((False,dark_cuts),(True,light_cuts)):
+        offsets, boxes = [], []
+        for threshold in thresholds:
+            pixels = ((value > threshold) if bright else (value < threshold)).astype(np.uint8)
+            pixels[:81] = pixels[248:] = 0
+            pixels[:, :120] = pixels[:, 360:] = 0
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(pixels)
+            votes = np.bincount(labels[145:190,222:258].ravel(),minlength=count)
+            votes[0] = 0
+            selected = int(votes.argmax())
+            x,y,width,height,area = stats[selected]
+            if (votes[selected] <= 100 or not 120 < x < x+width < 360
+                    or not 81 < y < y+height < 248 or not 40 < width < 190
+                    or not 35 < height < 145 or area <= .35*width*height):
+                continue
+            axis = x+width/2
+            if bright:
+                rows = []
+                for row in range(y,y+height):
+                    xs = np.flatnonzero(labels[row] == selected)
+                    if len(xs) > 30 and xs[-1]-xs[0] >= 45 and len(xs) > .5*(xs[-1]-xs[0]+1):
+                        rows.append((row,int(xs[0]),int(xs[-1])))
+                if len(rows) < 25:
+                    continue
+                rows = np.asarray(rows)
+                axis = float(np.median((rows[:,1]+rows[:,2])/2))
+                # Reject silhouettes whose centre drifts across the body rows.
+                if np.percentile(np.abs((rows[:,1]+rows[:,2])/2-axis),75) > 8:
+                    continue
+            offsets.append((axis-240)/480)
+            boxes.append((int(x),int(y),int(x+width),int(y+height)))
+        if len(boxes) < 2:
+            continue
+        groups = [[i for i,b in enumerate(boxes) if overlap(anchor,b) >= .80] for anchor in boxes]
+        stable = max(groups,key=len)
+        if len(stable) < 2:
+            continue
+        axes = [offsets[i] for i in stable]
+        if bright and np.ptp(axes) > .015:
+            continue
+        box = tuple(np.median(np.asarray([boxes[i] for i in stable]),axis=0))
+        h,w = frame.shape[:2]
+        return float(np.median(axes)), BodyBounds(
+            (round(v*scale) for v,scale in zip(box,(w/480,h/270,w/480,h/270))),
+            complete_silhouette=not bright)
+    return None,None
 
 
 def rear_axis_error(frame):

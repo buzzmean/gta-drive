@@ -263,6 +263,7 @@ class TaxiFSM:
         return Intent("calibrate")
 
     def reset_camera(self):
+        self.camera_unknown_since = None
         self.camera_phase = "CHECK"
         self.camera_attempts = self.camera_good_frames = 0
         self.next_camera_attempt = self.view_ready_at = float("-inf")
@@ -312,6 +313,16 @@ class TaxiFSM:
             return Intent("camera_misaligned")
         if now < self.view_ready_at:
             return Intent("camera_align")
+        if issue == "rear_axis_unconfirmed":
+            # Rear lamps already establish the rear hemisphere. An unknown
+            # silhouette supplies NO direction for further rotation.
+            self.camera_good_frames = 0
+            if self.camera_unknown_since is None:
+                self.camera_unknown_since = now
+            if now-self.camera_unknown_since >= 1.:
+                return self.pause("camera_axis_unconfirmed")
+            return Intent("camera_align")
+        self.camera_unknown_since = None
         if issue is None:
             if self.camera_phase == "CAMERA_ALIGN":
                 self.next_camera_attempt = now+self.camera["settle_seconds"]

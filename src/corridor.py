@@ -148,7 +148,7 @@ def rear_body_profile(frame):
     value = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 2]
     offsets = []
     boxes = []
-    for threshold in (20, 25, 30, 40, 55):
+    for threshold in (20, 25, 30, 40, 55, 70):
         dark = (value < threshold).astype(np.uint8)
         dark[:81] = dark[248:] = 0
         dark[:, :120] = dark[:, 360:] = 0

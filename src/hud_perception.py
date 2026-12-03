@@ -31,8 +31,18 @@ def vehicle_hud_visible(frame):
     h, w = frame.shape[:2]
     region = frame[round(h*.898):round(h*.925), round(w*.902):round(w*.935)]
     gray = cv2.cvtColor(cv2.resize(region, (64, 30)), cv2.COLOR_BGR2GRAY)
-    score = cv2.matchTemplate(gray, hud_template('speed_unit.png'), cv2.TM_CCOEFF_NORMED).max()
-    return bool(score >= .65)
+    template = hud_template('speed_unit.png')
+    score = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED).max()
+    if score >= .65:
+        return True
+    # The gauge is translucent: passing white road paint changes its low
+    # frequency background while the km/h glyphs remain at the same place.
+    # Compare local letter structure, rather than lowering the raw threshold.
+    def structure(image):
+        image = image.astype(np.float32)
+        return image-cv2.GaussianBlur(image,(0,0),3.)
+    score = cv2.matchTemplate(structure(gray),structure(template),cv2.TM_CCOEFF_NORMED).max()
+    return bool(score >= .70)
 
 
 def engine_running(frame):

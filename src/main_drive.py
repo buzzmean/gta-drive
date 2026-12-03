@@ -51,6 +51,19 @@ def report_control(sample, speed, keys, reason):
           flush=True)
 
 
+def cancelled_input_mission(mission, snapshot, action, now):
+    """Cancel effects, never refund the budget of already sent camera input."""
+    if action in MOUSE_TURNS:
+        mission.invalidate()
+        mission.camera_observation_gap(now)
+        return mission
+    mission = snapshot
+    if mission.state == State.TAKE_ORDER:
+        mission.phase_to("open", now)
+    mission.invalidate()
+    return mission
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="GTA screen driving assistant")
     parser.add_argument("--mode", choices=("taxi", "lane"), help="Default: taxi (lane with --route)")
@@ -247,10 +260,7 @@ def main(argv=None):
                         mission.pause("engine_input_uncertain" if action == "engine" else "vehicle_input_uncertain")
                         control.pause(mission.pause_reason, epoch)
                     elif not completed:
-                        mission = snapshot
-                        if mission.state == State.TAKE_ORDER:
-                            mission.phase_to("open", mission_time)
-                        mission.invalidate()
+                        mission = cancelled_input_mission(mission, snapshot, action, mission_time)
                         planner.reset()
                     if epoch != control.epoch:
                         mission.reset_camera()
@@ -324,7 +334,7 @@ def main(argv=None):
                         worker.slow_turn.clear()
                     if scene.camera_issue is None:
                         worker.end_turn.set()
-                    elif pending[0] in ("camera_coarse", "camera_fine") and scene.camera_issue in ("rear_axis_left", "rear_axis_right"):
+                    elif pending[0] in ("camera_coarse", "camera_fine") and scene.camera_issue in ("rear_axis_left", "rear_axis_right", "rear_axis_unconfirmed"):
                         worker.end_turn.set()
                     elif not cfg["camera"]["continuous_search"] and pending[0] == "camera_coarse" and scene.camera_near_axis:
                         worker.end_turn.set()

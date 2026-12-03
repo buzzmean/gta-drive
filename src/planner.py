@@ -242,7 +242,7 @@ class TaxiPlanner:
         asymmetric_access = (abs(offset) > self.d["edge_return_offset"]
                              and asphalt_side in available and -asphalt_side not in available)
         parking_access = (mode in ("join_road", "drive") and not self.strict_corridor
-                          and (asymmetric_access or (0 not in available
+                          and (asymmetric_access or (not available and scene.access_road is not None) or (0 not in available
                                and (abs(offset) > self.d["edge_return_offset"]
                                     or not any(curved_pavement(scene, side) for side in available)))))
         # A newly visible central candidate must not turn a confirmed side
@@ -347,7 +347,7 @@ class TaxiPlanner:
                     available.add(return_side)
             if 0 in available and not curved_pavement(scene, 0, reach=.45):
                 available.discard(0)
-        elif following and lane and abs(offset) > .15:
+        elif following and not parking_access and lane and abs(offset) > .15:
             available.discard(-int(np.sign(offset)))
         confirmed_failed = bool(available & self.failed)
         available -= self.failed

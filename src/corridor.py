@@ -459,9 +459,17 @@ def parking_side_candidate(scene, direction):
         return candidate
     # Appearance extends only model-seeded connected asphalt. Keep the same
     # row-by-row width, object veto and reach checks; never bridge an unseen gap.
-    if (forward_candidate(scene, direction).state != Corridor.CONFIRMED
-            or np.count_nonzero((scene.drivable_area > 0) & (scene.access_road > 0))
+    if (np.count_nonzero((scene.drivable_area > 0) & (scene.access_road > 0))
             < .006*scene.drivable_area.size):
+        return candidate
+    # When no geometric road trace exists, retain the original independent
+    # forward witness. A neutral courtyard patch alone cannot open a passage.
+    if scene.lane is None and forward_candidate(scene, direction).state != Corridor.CONFIRMED:
+        return candidate
+    h, w = scene.drivable_area.shape
+    roof = (scene.access_ego_mask or scene.ego_mask)[1]
+    front = scene.access_road[int((roof-.025)*h):int((roof-.012)*h), int(.46*w):int(.54*w)]
+    if not front.size or np.any(front.mean(axis=1) < .6):
         return candidate
     from dataclasses import replace
     combined = np.maximum(scene.drivable_area, scene.access_road)
@@ -507,6 +515,15 @@ def _parking_side_candidate(scene, direction, reach=.06):
         # Every cross-section still requires observed vehicle-width pavement.
         low = .08+.10*fraction if direction < 0 else lo - max(0., (roof-y/270)/.06)*.15
         high = .92-.10*fraction if direction > 0 else hi + max(0., (roof-y/270)/.06)*.15
+        # Follow the same tapered body envelope used by appearance evidence.
+        # A rectangular lateral limit clips real ground beside the narrowing
+        # roof, especially when the car is offset or seen under perspective.
+        shoulder = roof + .33*(bottom-roof)
+        taper = .25*(right-left)*np.clip((shoulder-y/270)/max(.001, shoulder-roof), 0., 1.)
+        if direction < 0:
+            high += taper
+        else:
+            low -= taper
         allowed = (xs >= low*480) & (xs <= high*480)
         coverage = np.convolve(road[y].astype(float), np.ones(2*half+1)/(2*half+1), mode="same")
         # At most two source pixels lateral travel per row; no jump between

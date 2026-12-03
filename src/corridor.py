@@ -394,6 +394,46 @@ def wide_turn_surface(scene, direction):
 
 
 def parking_side_candidate(scene, direction):
+    fixed = _fixed_parking_side_candidate(scene, direction)
+    if fixed.reason != "parking_path_gap":
+        return fixed
+    # Keep a continuous tube beside the body, but let its centre follow the
+    # observed road instead of requiring a single image-space straight line.
+    road = cv2.resize(scene.drivable_area, (480, 270), interpolation=cv2.INTER_NEAREST)
+    left, roof, right, bottom = scene.ego_mask
+    edge = left if direction < 0 else right
+    far, near = int((roof-.06)*270), int(min(.82, bottom-.04)*270)
+    if near <= far:
+        return fixed
+    lo, hi = ((.18, left-.04) if direction < 0 else (right+.04, .82))
+    h, w = scene.drivable_area.shape
+    for obj in scene.objects:
+        x, y, width, height = obj.box
+        if (obj.name != "traffic light" and y/h < bottom and (y+height)/h >= roof-.06
+                and x/w < hi+.04 and (x+width)/w > lo-.04):
+            return Candidate(direction, Corridor.BLOCKED, obj.name)
+        if obj.name != "traffic light":
+            road[max(0, int(y/h*270)):min(270, int(np.ceil((y+height)/h*270))),
+                 max(0, int(x/w*480)):min(480, int(np.ceil((x+width)/w*480)))] = 0
+    xs = np.arange(480)
+    allowed = (xs >= lo*480) & (xs <= hi*480)
+    reachable = allowed & (np.abs(xs-(edge+direction*.08)*480) <= .05*480)
+    half = round(.04*480)
+    for y in range(near, far-1, -1):
+        fraction = (y-far)/(near-far)
+        low = .08+.10*fraction if direction < 0 else lo
+        high = .92-.10*fraction if direction > 0 else hi
+        allowed = (xs >= low*480) & (xs <= high*480)
+        coverage = np.convolve(road[y].astype(float), np.ones(2*half+1)/(2*half+1), mode="same")
+        # At most two source pixels lateral travel per row; no jump between
+        # disconnected patches and no grace through actual missing pavement.
+        reachable = (np.convolve(reachable.astype(np.uint8), np.ones(5, np.uint8), mode="same") > 0) & allowed & (coverage >= .85)
+        if not reachable.any():
+            return fixed
+    return Candidate(direction, Corridor.CONFIRMED, "connected_side_tube")
+
+
+def _fixed_parking_side_candidate(scene, direction):
     """Connected near-ground path beside the body, not a distant side patch.
 
     The centre above the roof can be unsegmented in a courtyard. Check a

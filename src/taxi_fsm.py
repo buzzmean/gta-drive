@@ -428,6 +428,13 @@ class TaxiFSM:
                      and hud.health is not None and hud.fuel is not None and
                      ((hud.health < self.d['repair_threshold'] and now >= self.repair_after) or
                       (self.refuel_enabled and hud.fuel < self.d['fuel_threshold'] and now >= self.fuel_after)))
+        if fresh and self.control_ready and self.camera_calibrated and self.on_delivery_leg:
+            # A transient rear-lamp miss must not turn a moving delivery into
+            # stationary CALIBRATE. Release motion now, resume this same leg
+            # on a good frame; persistent bad views still latch a safe pause.
+            camera_intent = self.camera_guard(camera_issue, now, lane_offset, near_axis)
+            if camera_intent:
+                return camera_intent
         if not fresh or (self.control_ready and camera_issue and not self.order_menu_active) or (ordering and not servicing and
                 (not self.control_ready or bad_hud or not input_ready)):
             self.invalidate()

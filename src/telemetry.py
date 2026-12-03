@@ -46,6 +46,10 @@ class TickLog:
                                 frame_age_ms=(now-sample.captured)*1000,
                                 model_age_ms=(now-sample.model_time)*1000, **fields))
 
+    def record(self, event, **fields):
+        """Frame-independent events, including manual activation before frame 1."""
+        self.queue.put(dict(monotonic_s=monotonic(), event=event, **fields))
+
     def write(self):
         for row in iter(self.queue.get, None):
             try:

@@ -707,6 +707,12 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     driver.done.is_set.return_value = False
     driver.pause = Mock(side_effect=lambda *a: setattr(driver.done.is_set, "return_value", True))
     monkeypatch.setattr(drive, "Control", lambda *args, **kwargs: nullcontext(driver))
+    from src import manual_input
+    driver.window = SimpleNamespace(focused=lambda: True)
+    # This entry-point regression must never install live Windows hooks.
+    audit = Mock()
+    audit.snapshot.return_value = {"keys": [], "recent": False}
+    monkeypatch.setattr(manual_input, "ManualInputMonitor", lambda *args: nullcontext(audit))
     def execute(action, frame, origin):
         issued.append(action)
         if action == "/cmenu":

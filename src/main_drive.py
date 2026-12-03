@@ -102,6 +102,7 @@ def main(argv=None):
     with ExitStack() as stack:
         capture = stack.enter_context(VideoFileCapture(args.video) if args.video else LiveScreenCapture(args.region))
         frame_id = 0
+        manual = None
         previous_view = None
         if preview:
             control = None
@@ -118,6 +119,12 @@ def main(argv=None):
                 report_control, prefer_gamepad=taxi, window=GameWindow(cfg['supervision']['game_executables']),
                 progress=ProgressWatchdog(cfg['supervision']) if taxi else None))
             control.trace = trace
+            from .manual_input import ManualInputMonitor
+            def report_manual(row):
+                trace.record("manual_input", frame_id=frame_id, **row)
+                detail = row.get("key", "mouse")
+                print(f"MANUAL {detail} {row['action']} count={row.get('count', 1)}", flush=True)
+            manual = stack.enter_context(ManualInputMonitor(control.window.focused, report_manual))
             if taxi:
                 worker = InputWorker(control, cfg)
                 stack.callback(worker.close)
@@ -125,6 +132,8 @@ def main(argv=None):
                 origin = capture.region["left"], capture.region["top"]
             print("PAUSED. Pause/Break toggles driving. F10 brakes until stopped.", flush=True)
         while control is None or not control.done.is_set():
+            if manual is not None:
+                manual.poll()
             captured = monotonic()
             frame = capture.read()
             if frame is None:
@@ -380,6 +389,7 @@ def main(argv=None):
                            raw_speed=raw_speed, vehicle_hud_visible=hud_anchor,
                            nav=vars(instruments.nav), corridor=planner.diagnostics, state=mission.state.value,
                            phase=mission.phase, target=motion.target, steer=motion.steer, reason=motion.reason,
+                           manual_input=manual.snapshot() if manual is not None else None,
                            camera_mode=ai.camera_mode, control_ready=mission.control_ready,
                            ego_mask_xyxy=ai.ego_mask, raw_hp=raw_hud.health, raw_fuel=raw_hud.fuel,
                            calibrate_blockers=(["input_pending"] if intent.motion == "input_pending" else

@@ -123,7 +123,7 @@ def main(argv=None):
                 stack.callback(worker.close)
                 pending = None
                 origin = capture.region["left"], capture.region["top"]
-            print("PAUSED. F8 toggles driving. F10 brakes until stopped.", flush=True)
+            print("PAUSED. Pause/Break toggles driving. F10 brakes until stopped.", flush=True)
         while control is None or not control.done.is_set():
             captured = monotonic()
             frame = capture.read()

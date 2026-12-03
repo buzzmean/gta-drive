@@ -294,7 +294,7 @@ class Control(AbstractContextManager):
                     self.apply({"s"} if focused and self.brake_allowed(self.epoch) else RELEASED)
 
     def release(self, key):
-        if key == self.keyboard.Key.f8:
+        if key == self.keyboard.Key.pause:
             with self.lock:
                 if not self.emergency:
                     if not self.active and self.window and not self.window.bind():

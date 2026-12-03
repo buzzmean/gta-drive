@@ -12,16 +12,16 @@ from .route_follower import signature
 
 
 def main():
-    parser = argparse.ArgumentParser(description="F8 starts recording, F10 saves.")
+    parser = argparse.ArgumentParser(description="Pause/Break starts recording, F10 saves.")
     parser.add_argument("output", type=Path)
     parser.add_argument("--minimap", type=rectangle, required=True)
     parser.add_argument("--region", type=rectangle)
     args = parser.parse_args()
     key = ctypes.windll.user32.GetAsyncKeyState
     frames, turns = [], []
-    print("Focus GTA. F8 starts recording. F10 saves.")
+    print("Focus GTA. Pause/Break starts recording. F10 saves.")
     with LiveScreenCapture(args.region) as capture:
-        while not key(0x77) & 0x8000:
+        while not key(0x13) & 0x8000:
             if key(0x79) & 0x8000:
                 return
             time.sleep(.025)

@@ -12,6 +12,28 @@ from src.main_drive import plan, report_control
 from src.speedometer import SpeedHistory
 
 
+def test_pause_break_toggles_but_gta_screenshot_key_does_not():
+    control = Control.__new__(Control)
+    control.lock = Lock()
+    control.keyboard = Mock()
+    control.window, control.progress = None, None
+    control.active, control.emergency = False, False
+    control.apply = Mock()
+    control.release(control.keyboard.Key.f8)
+    assert not control.active
+    control.apply.assert_not_called()
+    control.release(control.keyboard.Key.pause)
+    assert control.active
+    control.apply.assert_called_with(set())
+    control.release(control.keyboard.Key.f8)
+    assert control.active
+    control.release(control.keyboard.Key.pause)
+    assert not control.active
+    control.emergency = True
+    control.release(control.keyboard.Key.pause)
+    assert not control.active
+
+
 def test_ocr_grace_uses_last_good_frame():
     speeds = SpeedHistory()
     assert speeds.update(20, 10.) == 20

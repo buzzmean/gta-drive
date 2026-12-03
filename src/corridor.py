@@ -469,7 +469,7 @@ def parking_side_candidate(scene, direction):
     small = cv2.resize(combined, (480, 270), interpolation=cv2.INTER_NEAREST)
     small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, np.ones((1, 13), np.uint8))
     combined = cv2.resize(small, combined.shape[::-1], interpolation=cv2.INTER_NEAREST)
-    supported = _parking_side_candidate(replace(scene, drivable_area=combined, ego_mask=scene.access_ego_mask or scene.ego_mask), direction, reach=.015)
+    supported = _parking_side_candidate(replace(scene, drivable_area=combined, ego_mask=scene.access_ego_mask or scene.ego_mask), direction, reach=0.)
     if supported.state == Corridor.CONFIRMED:
         return Candidate(direction, Corridor.CONFIRMED, "appearance_supported_side_tube")
     return supported if supported.state == Corridor.BLOCKED else candidate

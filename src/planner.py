@@ -284,7 +284,8 @@ class TaxiPlanner:
         stalled = (can_reverse and speed <= 2 and self.stall_since is not None and self.pulses >= 2
                    and now-self.stall_since >= self.d["stuck_seconds"]
                    and now-self.last_throttle <= self.d["stuck_seconds"])
-        front_blocked = any(c.reason == "person" for c in candidates)
+        front_blocked = (candidates[0].reason == "person" or
+                         (not available and any(c.reason == "person" for c in candidates)))
         close_object = any(o.name != "traffic light" and o.distance <= self.d["stop_distance_m"]
                            and o.box[0] < .65*scene.drivable_area.shape[1]
                            and o.box[0]+o.box[2] > .35*scene.drivable_area.shape[1] for o in scene.objects)

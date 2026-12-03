@@ -6,6 +6,8 @@ from math import atan2, pi
 import cv2
 import numpy as np
 
+from .delivery_hud import Destination
+from .delivery_landmarks import FootView
 from .config import pixels
 from .capture import crop
 
@@ -191,6 +193,8 @@ class HUD:
     pumps: tuple = ()
     order_row: str | None = None
     dialog_open: bool = False
+    destination: Destination | None = None
+    foot: FootView = FootView()
 
 
 def central_dialog_visible(frame):

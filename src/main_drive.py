@@ -1,3 +1,4 @@
+from dataclasses import replace
 if __name__ == "__main__":
     from .run_console import run_logged
 
@@ -25,6 +26,7 @@ from .speedometer import SpeedHistory, Speedometer
 from .config import DEFAULT_CONFIG, load_config, pixels
 from .game_input import InputWorker, MOUSE_TURNS
 from .hud_perception import HUDPerception, VitalFilter
+from .delivery_landmarks import DeliveryLandmarks
 from .order_receipt import ScreenReceipts
 from .planner import TaxiPlanner, plan, red_signal
 from .taxi_fsm import Intent, TaxiFSM, State
@@ -52,6 +54,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="GTA screen driving assistant")
     parser.add_argument("--mode", choices=("taxi", "lane"), help="Default: taxi (lane with --route)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--paid-goal", type=int, default=0, help="Pause after this many confirmed payments and returns to vehicle")
     parser.add_argument("--tick-log", type=Path, default=Path("logs/ticks.jsonl"))
     parser.add_argument("--video", type=Path)
     parser.add_argument("--ai-preview", action="store_true")
@@ -88,7 +91,8 @@ def main(argv=None):
         vitals = VitalFilter()
         vitals_epoch = None
         mission = TaxiFSM(cfg)
-        receipts = ScreenReceipts(cfg["order_receipts"], hud.ocr) if cfg.get("order_receipts", {}).get("verified") else None
+        receipts = ScreenReceipts.from_config(cfg, hud.ocr)
+        landmarks = DeliveryLandmarks()
         planner = TaxiPlanner(cfg)
         mission_time = 0.
         previous_time = previous_epoch = None
@@ -154,7 +158,11 @@ def main(argv=None):
                 if control is not None and control.active and control.epoch != vitals_epoch:
                     vitals = VitalFilter()
                     vitals_epoch = control.epoch
-                instruments = vitals.update(raw_hud, hud_time, service=mission.vital_service)
+                if mission.foot_active:
+                    vitals = VitalFilter()
+                    instruments = replace(raw_hud, health=None, fuel=None)
+                else:
+                    instruments = vitals.update(raw_hud, hud_time, service=mission.vital_service)
             track_route = route is not None and (preview or control.active)
             match = route.update(crop(frame, roi), reading) if track_route else None
             if preview:
@@ -196,7 +204,10 @@ def main(argv=None):
                     action, snapshot, issued, epoch = pending
                     pending = None
                     trace.emit(issued, "input_applied" if completed else "input_cancelled", action=action)
-                    if not completed:
+                    if not completed and action == "exit_enter":
+                        mission.pause("vehicle_input_uncertain")
+                        control.pause(mission.pause_reason, epoch)
+                    elif not completed:
                         mission = snapshot
                         if mission.state == State.TAKE_ORDER:
                             mission.phase_to("open", mission_time)
@@ -226,9 +237,6 @@ def main(argv=None):
                         worker.cancelled.set()
                         mission.camera_observation_gap(mission_time)
                 previous_time = captured
-                blocked = scene.lane is None or any(
-                    obj.distance <= cfg["driving"]["stop_distance_m"] and obj.name != "traffic light"
-                    for obj in scene.objects)
                 if monotonic()-captured <= .6:
                     issue = mission.vital_issue(instruments, captured, reading)
                     if issue:
@@ -237,10 +245,14 @@ def main(argv=None):
                         control.pause(issue, previous_epoch)
                         continue
                 event = None
-                if (receipts and pending is None and completed is None and monotonic()-captured <= .6
-                        and (mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF) or
-                             (mission.state == State.DRIVE_TO_PICKUP and mission_time-mission.since < 1.))):
-                    event = receipts.read(frame, mission, mission_time, stopped=reading is not None and reading <= 1)
+                if receipts and monotonic()-captured <= .6:
+                    event = receipts.read(frame, mission, captured, stopped=reading is not None and reading <= 1)
+                    if event:
+                        event = replace(event, observed=mission_time-(captured-event.observed))
+                    if mission.state in (State.DRIVE_TO_PICKUP, State.PICKUP, State.DRIVE_TO_DROPOFF):
+                        leg = "recipient" if mission.state == State.DRIVE_TO_DROPOFF else "sender"
+                        instruments = replace(instruments, destination=receipts.hud.destination(frame, leg))
+                        instruments = replace(instruments, foot=landmarks.read(frame, scene, replace(raw_hud, destination=instruments.destination), reading, mission))
                 if monotonic()-captured > .6:
                     worker.cancelled.set()
                     mission.invalidate()
@@ -273,20 +285,32 @@ def main(argv=None):
                     intent = Intent("input_pending")
                 else:
                     fsm_speed = reading if reading is None or mission.state in (State.CALIBRATE, State.TAKE_ORDER) else speed
-                    intent = mission.update(instruments, fsm_speed, mission_time, access_blocked=blocked,
+                    intent = mission.update(instruments, fsm_speed, mission_time,
                                             on_road=planner.on_road(scene),
                                             event=event, camera_issue=scene.camera_issue,
                                             vital_time=captured, input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
                                             lane_offset=scene.lane.lane_offset if scene.lane else None,
-                                            accepted=receipts is not None and receipts.accepted(mission.order_id+1, mission_time))
+                                            accepted=receipts is not None and receipts.accepted(mission.order_id+1, captured))
                 red = any(obj.name == "traffic light" and obj.distance <= cfg["driving"]["lookahead_m"]
                           and red_signal(frame, obj.box) for obj in scene.objects)
                 motion = planner.decide(scene, instruments, intent, speed, captured, red,
                                         recovery_enabled=mission.on_delivery_leg or mission.phase == "UTURN", speed_estimated=reading is None,
                                         throttle_applied=control.consume_throttle())
+                if args.paid_goal and mission.state == State.COMPLETE and mission.paid_orders >= args.paid_goal:
+                    mission.pause("paid_goal_reached")
+                if mission.foot_active:
+                    motion = replace(motion, target=0, steer=0, reason="foot_interaction", action=None)
                 if motion.reason == "stuck_unrecoverable" or mission.state == State.PAUSED:
                     worker.cancelled.set()
                     mission.pause(motion.reason)
+                    diagnostic = args.tick_log.parent / f"pause-{int(captured*1000)}-{frame_id}.jpg"
+                    saved = cv2.imwrite(str(diagnostic), frame)
+                    trace.emit(Sample(captured, speed, speeds.last_valid, 0, 0, None, mission.pause_reason,
+                                      frame_id=frame_id, model_time=model_time), "mission_paused",
+                               reason=mission.pause_reason, order_id=mission.order_id,
+                               previous_state=before.state.value, previous_phase=before.phase, paid_orders=mission.paid_orders,
+                               receipt=vars(event) if event else None, diagnostic_frame=str(diagnostic) if saved else None,
+                               destination=vars(instruments.destination) if instruments.destination else None)
                     control.pause(mission.pause_reason, previous_epoch)
                     continue
                 stage = {State.DRIVE_TO_PICKUP: 1, State.PICKUP: 2,
@@ -322,7 +346,14 @@ def main(argv=None):
                            camera_good_frames=mission.camera_good_frames,
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
-                           visual_motion=scene.visual_motion, order_id=mission.order_id, action=intent.action)
+                           visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,
+                           action=motion.action or intent.action, previous_state=before.state.value,
+                           previous_phase=before.phase, expected=mission.expected_observation,
+                           transition_reason=mission.transition_reason(before.state, before.phase, event, intent),
+                           receipt=vars(event) if event else None,
+                           receipt_age_s=mission_time-event.observed if event else None,
+                           observations_age_ms=1000*(monotonic()-captured), foot=vars(instruments.foot),
+                           destination=vars(instruments.destination) if instruments.destination else None)
                 control.submit(sample)
                 action = motion.action or intent.action
                 if pending is None and mission.state == State.CALIBRATE and worker.chat_open.is_set():

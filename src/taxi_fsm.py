@@ -29,6 +29,8 @@ class OrderEvent:
     order_id: int
     stage: str
     observed: float  # active mission clock, same domain as update(now)
+    server_second: int | None = None
+    amount: int | None = None
 
 
 class TaxiFSM:
@@ -67,6 +69,14 @@ class TaxiFSM:
         self.vital_counts = {}
         self.damage_baseline = None
         self.paid_orders = 0
+        self.paid_order = None
+        self.foot_active = False
+        self.foot_since = 0.
+        self.stationary_frames = 0
+        self.foot_frames = 0
+        self.step_count = 0
+        self.best_distance = None
+        self.last_progress = 0.
         self.refuel_enabled = config["refuel"]["enabled"]
         self.fuel_due = False
         self.pause_reason = None
@@ -88,7 +98,7 @@ class TaxiFSM:
             self.vital_stamp = None
 
     def vital_issue(self, hud, now, speed):
-        if now == self.vital_stamp:
+        if self.foot_active or now == self.vital_stamp:
             return None
         if self.vital_stamp is None or not 0 < now-self.vital_stamp <= self.preflight["max_gap"]:
             self.vital_counts.clear()
@@ -301,7 +311,7 @@ class TaxiFSM:
             return Intent("uturn", turn_direction=self.turn_direction)
         return Intent("drive")
 
-    def update(self, hud, speed, now, *, access_blocked=False, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, input_ready=True, fresh=True, vital_time=None):
+    def update(self, hud, speed, now, *, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, input_ready=True, fresh=True, vital_time=None):
         self.stopped |= stop
         if self.stopped:
             self.control_ready = False
@@ -371,8 +381,9 @@ class TaxiFSM:
             if not hud.dialog_open:
                 self.order_line_seen = nav.has_route_line
             after_start = self.phase in ("confirm", "retry")
-            if (not hud.dialog_open and ((after_start and (accepted or nav.has_route_line))
-                    or (self.phase in ("select_delivery", "start_delivery") and appeared))):
+            route_hint = (after_start and nav.has_route_line or
+                          self.phase in ("select_delivery", "start_delivery") and appeared)
+            if not hud.dialog_open and (after_start and accepted or route_hint):
                 self.order_id += 1
                 self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
                 self.road_frames = 0
@@ -406,7 +417,22 @@ class TaxiFSM:
             self.observe_motion(speed, now)
             if not self.arrival_armed:
                 return self.drive_intent(nav, on_road, now, speed)
-        if self.on_delivery_leg and nav.arrived_at_checkpoint:
+        destination = hud.destination
+        expected_leg = "recipient" if self.state == State.DRIVE_TO_DROPOFF else "sender"
+        metres = destination.metres if destination and destination.leg == expected_leg else None
+        # The sender receipt in the reference appears while still in motion.
+        if confirmed and event.stage == "picked_up" and self.state in (State.PICKUP, State.DRIVE_TO_PICKUP):
+            return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
+        if confirmed and event.stage == "paid" and self.state == State.DRIVE_TO_DROPOFF:
+            if self.paid_order != self.order_id:
+                self.paid_order = self.order_id
+                self.paid_orders += 1
+            if not self.foot_active:
+                self.control_ready = False
+                return self.enter(State.COMPLETE, now)
+        if self.foot_active:
+            return self.foot_step(hud, now)
+        if self.on_delivery_leg and metres is not None and metres <= 3:
             # A central marker warrants slowing down. Only a fresh stopped
             # reading can start the bounded wait for server confirmation.
             if not stopped:
@@ -417,16 +443,80 @@ class TaxiFSM:
         if self.state == State.PICKUP or self.phase == "deliver":
             pickup = self.state == State.PICKUP
             expected = "picked_up" if pickup else "paid"
-            if confirmed and stopped and event.stage == expected:
-                if pickup:
-                    return self.enter(State.DRIVE_TO_DROPOFF, now, "JOIN_ROAD")
-                self.paid_orders += 1
-                self.control_ready = False
-                return self.enter(State.COMPLETE, now)
+            eligible = (not pickup and speed == 0 and metres in (1, 2, 3) and
+                        hud.foot.porch and hud.foot.car_saved and hud.foot.vehicle_hud)
+            self.stationary_frames = self.stationary_frames + 1 if eligible else 0
+            if self.stationary_frames >= 3 and age >= .35:
+                self.foot_since = self.last_progress = now
+                self.foot_active = True
+                self.step_count = self.foot_frames = self.stationary_frames = 0
+                self.best_distance = metres
+                return self.phase_to("verify_exit", now, "exit_enter")
             if age >= self.t["order_evidence_timeout"]:
                 return self.pause(expected + "_unconfirmed")
             return Intent()
         return self.drive_intent(nav, on_road, now, speed)
+
+    @property
+    def expected_observation(self):
+        return {"verify_exit": "person_and_vehicle_hud_absent", "walk_to_recipient": "paid",
+                "return_to_car": "own_car_near", "verify_seated": "vehicle_hud_restored",
+                "deliver": "paid", "confirm": "order_accepted"}.get(
+                    self.phase, "picked_up" if self.state == State.PICKUP else None)
+
+    def transition_reason(self, state, phase, event, intent):
+        if (state, phase) == (self.state, self.phase):
+            return None
+        if event and event.order_id == self.order_id:
+            return event.stage
+        if self.phase in ("wait", "deliver") and state in (State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF):
+            return "stopped_at_checkpoint"
+        return intent.action or self.phase
+
+    def foot_step(self, hud, now):
+        view = hud.foot
+        if now-self.foot_since > 18 or self.step_count >= 12:
+            return self.pause("foot_interaction_unconfirmed")
+        if self.phase == "verify_exit":
+            self.foot_frames = self.foot_frames+1 if view.pedestrian and not view.vehicle_hud else 0
+            if self.foot_frames >= 2:
+                self.foot_frames = 0
+                return self.phase_to("walk_to_recipient", now)
+        elif self.phase == "walk_to_recipient":
+            if self.paid_order == self.order_id:
+                return self.phase_to("return_to_car", now)
+            target = hud.destination
+            if not target or target.leg != "recipient" or target.metres is None or view.vehicle_hud:
+                return Intent()
+            if target.metres < self.best_distance:
+                self.best_distance, self.last_progress = target.metres, now
+            if now-self.last_progress > 3:
+                return self.pause("foot_no_progress")
+            return self.walk(target.x, now)
+        elif self.phase == "return_to_car":
+            if view.car_x is None or view.vehicle_hud:
+                return Intent()
+            if view.car_close and view.pedestrian:
+                self.foot_frames += 1
+                if self.foot_frames >= 2:
+                    self.foot_frames = 0
+                    return self.phase_to("verify_seated", now, "exit_enter")
+            else:
+                self.foot_frames = 0
+                return self.walk(view.car_x, now)
+        elif self.phase == "verify_seated":
+            self.foot_frames = self.foot_frames+1 if view.vehicle_hud and not view.pedestrian else 0
+            if self.foot_frames >= 3:
+                self.foot_active = self.control_ready = False
+                return self.enter(State.COMPLETE, now)
+        return Intent()
+
+    def walk(self, x, now):
+        if now-self.since < .25:
+            return Intent()
+        self.step_count += 1
+        action = "look_left" if x < .43 else "look_right" if x > .57 else "walk_forward"
+        return self.phase_to(self.phase, now, action)
 
     def refuel(self, hud, stopped, now, on_road):
         p, age = self.phase, now-self.since

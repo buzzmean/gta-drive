@@ -408,4 +408,6 @@ class TaxiPlanner:
         else:
             self.demand_since = None
         self.diagnostics.update(state="CONFIRMED", reason=reason, selected=direction)
+        if hud.destination and hud.destination.metres is not None and hud.destination.metres <= 10:
+            target = min(target, 10.)
         return Motion(target, steer, reason, True)

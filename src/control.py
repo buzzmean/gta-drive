@@ -112,6 +112,8 @@ def drive_decision(sample, now, epoch, analog=False):
         return RELEASED, "waiting_frame" if elapsed <= SPEED_HOLD_SECONDS else "frame_timeout"
     if now > sample.captured + .6:
         return RELEASED, "frame_timeout"
+    if sample.reason == "foot_interaction":
+        return RELEASED, sample.reason
     if (sample.reason == "lane_lost" and sample.lane_missing_since is not None
             and now <= sample.lane_missing_since + .5):
         return RELEASED, "lane_grace"

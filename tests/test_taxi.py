@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from src.ai_perception import Detection, Lane, Scene
+from src.delivery_hud import Destination
 from src.config import load_config, pixels
 from src.control import Control, Sample, drive_decision
 from src.game_input import ActionCancelled, GameActions, open_gamepad
@@ -21,7 +22,8 @@ def config():
 
 IDLE = HUD(.9, .8, Navigation())
 ROAD = replace(IDLE, nav=Navigation(.25, .1, has_route_line=True))
-ZONE = replace(IDLE, nav=Navigation(0, 0, True, True))
+ZONE = replace(IDLE, nav=Navigation(0, 0, True, True), destination=Destination("sender", .5, 3))
+RECIPIENT = replace(ZONE, destination=Destination("recipient", .5, 2))
 
 
 def calibrated(config):
@@ -49,8 +51,8 @@ def test_complete_order(config):
     f.update(ROAD, 0, 16, event=OrderEvent(f.order_id, "picked_up", 16))
     assert f.state == State.DRIVE_TO_DROPOFF
     assert f.update(ROAD, 20, 17).motion == "join_road"
-    assert f.update(ZONE, 5, 18).motion == "stop"
-    f.update(ZONE, 0, 19)
+    assert f.update(RECIPIENT, 5, 18).motion == "stop"
+    f.update(RECIPIENT, 0, 19)
     f.update(IDLE, 0, 20)
     assert f.state == State.DRIVE_TO_DROPOFF
     f.update(IDLE, 0, 22, event=OrderEvent(f.order_id, "paid", 22))
@@ -97,9 +99,9 @@ def test_arrival_requires_motion_on_each_leg(config, leg):
     for now, speed, hud in [(2, 0, ZONE), (10, 0, IDLE), (11, 5, ZONE),
                             (12, 5, ZONE), (13, None, ZONE), (20, 4, ZONE),
                             (21.99, 4, ZONE)]:
-        assert f.update(hud, speed, now, access_blocked=True).motion == "join_road"
+        assert f.update(hud, speed, now, on_road=False).motion == "join_road"
         assert (f.state, f.phase) == (leg, "JOIN_ROAD")
-    assert f.update(ZONE, 4, 22).motion == "stop"
+    assert f.update(ZONE if leg == State.DRIVE_TO_PICKUP else RECIPIENT, 4, 22).motion == "stop"
 
 
 def test_pickup_fallback_runs_once_and_times_out(config):
@@ -1013,7 +1015,7 @@ def test_highway_run_044037_ticks_147_149(config, leg):
     f.enter(leg, 0)
     near = replace(ROAD, nav=Navigation(-.1758317, .10723, True, False, has_route_line=True))
     for tick, lane in enumerate((-.13646, None, -.15417), 147):
-        intent = f.update(near, 10, tick / 10, lane_offset=lane, access_blocked=lane is None)
+        intent = f.update(near, 10, tick / 10, lane_offset=lane, on_road=lane is not None)
         assert f.state == leg and f.on_delivery_leg
         assert intent.action is None
     f.update(IDLE, 0, 15)

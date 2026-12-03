@@ -21,6 +21,13 @@ class ScreenReceipts:
         self.consumed = set()
         self.bound_at = float('-inf')
 
+    @classmethod
+    def from_config(cls, config, ocr):
+        profile = config["order_receipts"]
+        if profile.get("profile") == "amazing_0450":
+            return ChatReceipts(ocr)
+        return cls(profile, ocr) if profile.get("verified") else None
+
     def read(self, frame, mission, now, *, stopped=True):
         if mission.stopped:
             self.previous = None
@@ -68,3 +75,69 @@ class ScreenReceipts:
     def accepted(self, next_job, now=None):
         return (self.bound is not None and self.bound[1] == next_job
                 and (now is None or 0 <= now-self.bound_at <= 1.))
+
+class ChatReceipts:
+    """Bind new timestamped personal messages to one local order generation."""
+    def __init__(self, ocr):
+        from .delivery_hud import DeliveryHUD
+        self.hud = DeliveryHUD(ocr)
+        self.previous = None
+        self.seen = set()
+        self.pending = {}
+        self.bound = None
+        self.pickup_stamp = None
+        self.event = None
+        self.last = None
+        self.observed_job = None
+        self.job_start = None
+
+    def observe(self, frame, mission, now):
+        if mission.order_id != self.observed_job:
+            self.observed_job, self.job_start = mission.order_id, now
+        tokens = set(self.hud.chat(frame).items())
+        if self.previous is None:
+            self.seen.update(tokens)  # Existing chat is history.
+        continuous = self.last is not None and 0 < now-self.last <= .6
+        if not continuous:
+            self.pending.clear()
+        for token in tokens:
+            if token in self.seen:
+                continue
+            stage, stamp = token
+            # Multiple frames may show a line for minutes. Assign scope at
+            # first appearance, including messages visible during menu input.
+            if token not in self.pending:
+                self.pending[token] = (mission.order_id, mission.state, mission.phase, now)
+            if not continuous or token not in self.previous:
+                continue
+            order, state, phase, first = self.pending[token]
+            self.seen.add(token)
+            if now-first > 1:
+                continue
+            if (stage == "accepted" and state == State.TAKE_ORDER and phase in ("confirm", "retry")
+                    and mission.order_id in (order, order+1)):
+                self.bound = (order+1, stamp, now)
+                self.pickup_stamp = None
+            elif (stage == "accepted" and state == State.DRIVE_TO_PICKUP and order == mission.order_id
+                  and first-self.job_start <= 1 and (not self.bound or self.bound[0] != order)):
+                self.bound = (order, stamp, now)
+                self.pickup_stamp = None
+            if not self.bound or self.bound[0] != order:
+                continue
+            anchor = self.bound[1] if stage == "picked_up" else self.pickup_stamp
+            if anchor is None or not 0 < (stamp-anchor) % 86400 < 3600:
+                continue
+            if stage == "picked_up" and state in (State.DRIVE_TO_PICKUP, State.PICKUP):
+                self.pickup_stamp = stamp
+                self.event = OrderEvent(order, stage, now, stamp)
+            elif stage == "paid" and state == State.DRIVE_TO_DROPOFF:
+                self.event = OrderEvent(order, stage, now, stamp, self.hud.amount)
+        self.previous, self.last = tokens, now
+        self.pending = {k:v for k,v in self.pending.items() if k in tokens and k not in self.seen}
+
+    def read(self, frame, mission, now, *, stopped=True):
+        self.observe(frame, mission, now)
+        return self.event if self.event and 0 <= now-self.event.observed <= 1 else None
+
+    def accepted(self, next_job, now):
+        return self.bound is not None and self.bound[0] == next_job and 0 <= now-self.bound[2] <= 1.

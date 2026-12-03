@@ -166,7 +166,7 @@ class GameActions:
 
     def turn_camera(self, dx):
         from pynput._util.win32 import INPUT
-        steps = (dx+29)//30
+        steps = max(1, (abs(dx)+29)//30)
         for i in range(steps):
             self._check()
             move = INPUT(type=INPUT.MOUSE)
@@ -186,6 +186,10 @@ class GameActions:
             self.toggle_engine()
         elif action == "exit_enter":
             self.enter_exit_car()
+        elif action in ("look_left", "look_right"):
+            self.turn_camera(-120 if action == "look_left" else 120)
+        elif action == "walk_forward":
+            self.tap_menu("w", .14)
         elif action == "unlock":
             self.unlock_doors()
         elif action == "close_menu":

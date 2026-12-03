@@ -1,3 +1,4 @@
+from dataclasses import replace
 """Read the parking DVR without instantiating any keyboard, gamepad or menu adapter."""
 import argparse
 import json
@@ -10,6 +11,7 @@ from .ai_perception import Perception
 from .config import load_config, pixels
 from .control import Sample, drive_decision
 from .hud_perception import HUDPerception, VitalFilter
+from .delivery_landmarks import DeliveryLandmarks
 from .order_receipt import ScreenReceipts
 from .planner import TaxiPlanner, red_signal
 from .speedometer import SpeedHistory, Speedometer
@@ -25,8 +27,9 @@ def replay(path, times=None, *, config=None):
     ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()
     meter.warm_up()
-    receipts = ScreenReceipts(cfg["order_receipts"], meter.ocr) if cfg.get("order_receipts", {}).get("verified") else None
+    receipts = ScreenReceipts.from_config(cfg, meter.ocr)
     speeds, planner, mission = SpeedHistory(), TaxiPlanner(cfg), TaxiFSM(cfg)
+    landmarks = DeliveryLandmarks()
     vitals = VitalFilter()
     eligibility = TaxiPlanner(cfg)
     mission.begin_camera_check()
@@ -52,11 +55,20 @@ def replay(path, times=None, *, config=None):
             model_time = monotonic()
             hud = sensors.read(frame, scene.objects, vehicle_hud=speeds.last_valid == t,
                                find_dialog=mission.state == State.TAKE_ORDER)
-            hud = vitals.update(hud, t, service=mission.vital_service)
+            raw = hud
+            if mission.foot_active:
+                vitals = VitalFilter()
+                hud = replace(raw, health=None, fuel=None)
+            else:
+                hud = vitals.update(raw, t, service=mission.vital_service)
             eligible = eligibility.decide(scene, hud, Intent("join_road"), speed, t)
             event = None
-            if receipts and mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF, State.DRIVE_TO_PICKUP):
+            if receipts:
                 event = receipts.read(frame, mission, t, stopped=speeds.last_valid == t and speed <= 1)
+                if mission.state in (State.DRIVE_TO_PICKUP, State.PICKUP, State.DRIVE_TO_DROPOFF):
+                    leg = "recipient" if mission.state == State.DRIVE_TO_DROPOFF else "sender"
+                    hud = replace(hud, destination=receipts.hud.destination(frame, leg))
+                    hud = replace(hud, foot=landmarks.read(frame, scene, replace(raw, destination=hud.destination), speed if speeds.last_valid == t else None, mission))
             intent = mission.update(hud, speed if speeds.last_valid == t else None, t,
                                     on_road=planner.on_road(scene), event=event,
                                     accepted=receipts is not None and receipts.accepted(mission.order_id+1, t),
@@ -67,11 +79,16 @@ def replay(path, times=None, *, config=None):
             motion = planner.decide(scene, hud, intent, speed, t, red, recovery_enabled=mission.on_delivery_leg or mission.phase == "UTURN",
                                     speed_estimated=speeds.last_valid != t,
                                     throttle_applied=applied_throttle)
+            if mission.state == State.PAUSED:
+                motion = replace(motion, target=0, steer=0, reason=mission.pause_reason, action=None)
+            elif mission.foot_active:
+                motion = replace(motion, target=0, steer=0, reason="foot_interaction", action=None)
             sample = Sample(t, speed, speeds.last_valid, motion.target, motion.steer, None, motion.reason,
                             taxi_state=mission.state.value, stall_recovery=motion.stall_recovery, rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until)
             keys, reason = drive_decision(sample, t, epoch)
             applied_throttle = "w" in keys
-            yield dict(hp=hud.health, fuel=hud.fuel, ready_frames=mission.ready_frames, lane=scene.lane.lane_offset if scene.lane else None, control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
+            yield dict(destination=vars(hud.destination) if hud.destination else None, foot=vars(hud.foot),
+                       receipt=vars(event) if event else None, paid_orders=mission.paid_orders, hp=hud.health, fuel=hud.fuel, ready_frames=mission.ready_frames, lane=scene.lane.lane_offset if scene.lane else None, control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,
                        model_age_ms=(monotonic()-model_time)*1000, speed=speed, estimated=speeds.last_valid != t,
                        gps_angle=hud.nav.gps_angle, has_route_line=hud.nav.has_route_line,
                        line_quality=getattr(hud.nav, "line_quality", None), speed_source="rapidocr" if speeds.last_valid == t else "held" if speed is not None else "unknown",

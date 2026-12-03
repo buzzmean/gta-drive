@@ -99,6 +99,9 @@ def load_config(path=DEFAULT_CONFIG):
             and .004 <= camera["mouse_step_interval"] <= .05):
         raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
+    value = d.setdefault("recovery_progress_m", 4.)
+    if isinstance(value, bool) or not isinstance(value, (int,float)) or not 2 <= value <= 30:
+        raise ValueError("Invalid driving.recovery_progress_m")
     if not 0 < d.setdefault("parking_access_speed", 12) <= 14:
         raise ValueError("Invalid parking access speed")
     if not (.15 < d.setdefault("edge_return_offset", .35) < 1

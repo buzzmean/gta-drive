@@ -87,6 +87,9 @@ class TaxiPlanner:
         self.reverse_steer = 0.
         self.behind_until = float("-inf")
         self.demand_since = self.last_decision = None
+        self.forward_progress_m = 0.
+        self.last_progress_speed = None
+        self.forward_progress_allowed = True
         self.exhausted = False
         self.reverse_attempts = 0
         self.last_throttle = None
@@ -162,6 +165,10 @@ class TaxiPlanner:
 
     def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True,
                speed_estimated=False, throttle_applied=False):
+        elapsed = now-self.last_decision if self.last_decision is not None else 0.
+        previous_speed = self.last_progress_speed
+        previous_reason = self.diagnostics.get("reason")
+        self.last_progress_speed = speed if not speed_estimated else None
         if self.last_decision is not None and not 0 < now-self.last_decision <= .6:
             self.demand_since = None
             self.pending, self.confirmations = None, 0
@@ -175,7 +182,8 @@ class TaxiPlanner:
         if appearance_access:
             available.intersection_update({0})
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
-                                failed=sorted(self.failed), reason="pending")
+                                failed=sorted(self.failed), reason="pending",
+                                recovery_attempts=self.reverse_attempts, forward_progress_m=self.forward_progress_m)
         def stop(reason, state=Corridor.UNKNOWN):
             self.demand_since = None
             self.reverse_until = 0.
@@ -223,7 +231,23 @@ class TaxiPlanner:
         # A failed corridor remains excluded through missing observations,
         # stops and OCR dropouts. Only sustained observed travel clears it.
         moving = scene.visual_motion
-        if speed >= 5 and not speed_estimated and moving is not None and moving >= 1:
+        if previous_reason in ("stuck_reverse", "uturn_reverse"):
+            self.forward_progress_allowed = False
+        elif speed <= 1 and not speed_estimated and previous_reason != "recovery_stop":
+            self.forward_progress_allowed = True
+        if (0 < elapsed <= .6 and not speed_estimated and previous_speed is not None
+                and speed >= 3 and previous_speed >= 3 and moving is not None and moving >= 1):
+            distance = (speed+previous_speed)*.5/3.6*elapsed
+            if previous_reason in ("stuck_reverse", "uturn_reverse"):
+                self.forward_progress_m = max(0., self.forward_progress_m-distance)
+            elif self.forward_progress_allowed and previous_reason in ("navigate", "pass", "join_road", "appearance_supported_access", "exit_forward"):
+                self.forward_progress_m += distance
+        if not self.exhausted and self.forward_progress_m >= self.d["recovery_progress_m"]:
+            self.failed.clear()
+            self.reverse_attempts = 0
+            self.reassess_at = None
+            self.forward_progress_m = 0.
+        if self.forward_progress_allowed and speed >= 5 and not speed_estimated and moving is not None and moving >= 1:
             if self.progress_since is None:
                 self.progress_since = now
             elif now-self.progress_since >= 2.:

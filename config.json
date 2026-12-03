@@ -60,6 +60,7 @@
     "turn_slowdown": 0.72,
     "edge_return_offset": 0.35,
     "max_reverse_attempts": 3,
+    "recovery_progress_m": 4.0,
     "stuck_seconds": 1.6,
     "yard_speed": 16,
     "parking_access_speed": 12,

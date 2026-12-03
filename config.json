@@ -1,6 +1,6 @@
 {
   "controls": {
-    "backend": "analog", "throttle_rise_per_s": 0.6, "throttle_fall_per_s": 2.0,
+    "backend": "keyboard_smooth", "throttle_rise_per_s": 0.6, "throttle_fall_per_s": 2.0,
     "brake_rise_per_s": 2.0, "steering_rate_per_s": 1.2
   },
   "refuel": {"enabled": false},

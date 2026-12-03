@@ -394,6 +394,25 @@ def wide_turn_surface(scene, direction):
 
 
 def parking_side_candidate(scene, direction):
+    candidate = _parking_side_candidate(scene, direction)
+    if (candidate.reason != "parking_path_gap" or scene.camera_issue
+            or scene.access_road is None or scene.camera_mode != "third_person"):
+        return candidate
+    # Appearance extends only model-seeded connected asphalt. Keep the same
+    # row-by-row width, object veto and reach checks; never bridge an unseen gap.
+    if (forward_candidate(scene, direction).state != Corridor.CONFIRMED
+            or np.count_nonzero((scene.drivable_area > 0) & (scene.access_road > 0))
+            < .006*scene.drivable_area.size):
+        return candidate
+    from dataclasses import replace
+    combined = np.maximum(scene.drivable_area, scene.access_road)
+    supported = _parking_side_candidate(replace(scene, drivable_area=combined), direction)
+    if supported.state == Corridor.CONFIRMED:
+        return Candidate(direction, Corridor.CONFIRMED, "appearance_supported_side_tube")
+    return supported if supported.state == Corridor.BLOCKED else candidate
+
+
+def _parking_side_candidate(scene, direction):
     fixed = _fixed_parking_side_candidate(scene, direction)
     if fixed.reason != "parking_path_gap":
         return fixed

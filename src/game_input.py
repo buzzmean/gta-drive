@@ -62,6 +62,68 @@ class XboxController:
         self.pad.update()
 
 
+class KeyboardAxes:
+    """Pulse-density scan-code transport. Called by the 125 Hz control worker.
+
+    This is digital output, not a virtual analog device. Fractional demand is
+    integrated over time into short taps; no sleeps, bursts or stale backlog.
+    """
+    def __init__(self, keyboard, clock=monotonic):
+        self.keyboard, self.clock = keyboard, clock
+        self.last = clock()
+        self.values = [0., 0., 0.]
+        self.held = set()
+        self.budget = {k: 0. for k in ("w", "s", "a", "d")}
+
+    def reset(self):
+        self.values = [0., 0., 0.]
+        self.update()
+
+    def right_trigger_float(self, *, value_float):
+        self.values[0] = value_float
+
+    def left_trigger_float(self, *, value_float):
+        self.values[1] = value_float
+
+    def left_joystick_float(self, *, x_value_float, y_value_float):
+        self.values[2] = x_value_float
+
+    def update(self):
+        now = self.clock()
+        dt = max(0., min(.016, now-self.last))
+        self.last = now
+        gas, brake, steer = self.values
+        demands = {"w": gas if not brake else 0., "s": brake,
+                   "a": max(0., -steer), "d": max(0., steer)}
+        wanted = set()
+        for key, duty in demands.items():
+            # Always leave neutral intervals; safety releases clear all credit.
+            duty = min(.8, duty)
+            if duty <= 0:
+                self.budget[key] = 0.
+                continue
+            self.budget[key] = min(.024, self.budget[key] + duty*dt)
+            if key in self.held:
+                self.budget[key] -= dt
+                if self.budget[key] > 0:
+                    wanted.add(key)
+            elif self.budget[key] >= .016:
+                wanted.add(key)
+        for key in sorted(self.held-wanted):
+            self.keyboard.send(key, False)
+            self.held.remove(key)
+        for key in sorted(wanted-self.held):
+            self.keyboard.send(key, True)
+            self.held.add(key)
+
+
+class SmoothKeyboardController(XboxController):
+    backend = "keyboard_smooth"
+
+    def __init__(self, keyboard, clock=monotonic, settings=None):
+        super().__init__(KeyboardAxes(keyboard, clock), clock, settings)
+
+
 def open_gamepad(factory=None, *, required=False, settings=None):
     try:
         if factory is None:

@@ -17,9 +17,9 @@ def load_config(path=DEFAULT_CONFIG):
     with open(path, encoding="utf-8-sig") as file:
         config = json.load(file)
     controls = config.setdefault("controls", {})
-    controls.setdefault("backend", "analog")
-    if controls["backend"] not in ("analog", "keyboard"):
-        raise ValueError("controls.backend must be analog or keyboard")
+    controls.setdefault("backend", "keyboard_smooth")
+    if controls["backend"] not in ("analog", "keyboard", "keyboard_smooth"):
+        raise ValueError("controls.backend must be analog, keyboard or keyboard_smooth")
     for key, default in (("throttle_rise_per_s", .6), ("throttle_fall_per_s", 2.),
                          ("brake_rise_per_s", 2.), ("steering_rate_per_s", 1.2)):
         value = controls.setdefault(key, default)

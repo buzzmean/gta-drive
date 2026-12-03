@@ -426,6 +426,8 @@ class TaxiPlanner:
             # Taper outward input to zero before entering the edge-return band.
             steer *= min(1., (self.d["edge_return_offset"]-abs(offset))/.05)
         if parking_access:
+            if any(c.direction == direction and c.reason == "appearance_supported_side_tube" for c in access):
+                target = min(target, 10.)
             steer = direction*.45
             target = min(target, self.d["parking_access_speed"])
         if not nav.has_route_line:

@@ -71,10 +71,21 @@ def test_reverse_starts_softly_without_inheriting_full_brake():
 
 
 @pytest.mark.parametrize("reason", ["frame_timeout", "ocr_timeout", "camera_align", "pedestrian", "window_lost"])
-def test_stop_bypasses_ramp_and_resets_real_axes(reason):
+@pytest.mark.parametrize("backend", ["gamepad", "keyboard_smooth"])
+def test_stop_bypasses_ramp_and_resets_real_axes(reason, backend):
     ctl = Control.__new__(Control)
     ctl.gamepad, now = pad_clock()
+    if backend == "keyboard_smooth":
+        from src.game_input import SmoothKeyboardController
+        ctl.gamepad = SmoothKeyboardController(Mock(), clock=lambda: now[0])
     ctl.gamepad.write(.6, 0, .5)
+    if backend == "keyboard_smooth":
+        for i in range(1, 10):
+            now[0] = i*.008
+            ctl.gamepad.write(.6, 0, .5)
+            if ctl.gamepad.pad.held:
+                break
+        assert ctl.gamepad.pad.held
     ctl.device = Mock()
     ctl.held = {"w", "d"}
     ctl.active, ctl.emergency, ctl.done = True, False, Event()
@@ -83,6 +94,8 @@ def test_stop_bypasses_ramp_and_resets_real_axes(reason):
     ctl.brake_guard, ctl.brake_reading = BrakeGuard(), 0
     ctl.apply(set())
     assert ctl.gamepad.axes == (0., 0., 0.)
+    if backend == "keyboard_smooth":
+        assert not ctl.gamepad.pad.held
 
 
 def test_disconnect_stops_session_and_does_not_press_keyboard():
@@ -99,3 +112,57 @@ def test_disconnect_stops_session_and_does_not_press_keyboard():
     assert ctl.done.is_set() and not ctl.active
     assert ctl.pause_reason == "input_backend_lost"
     ctl.device.send.assert_not_called()
+
+
+@pytest.mark.parametrize("duty", [.08, .25, .65])
+def test_smooth_keyboard_delivers_bounded_taps_at_requested_duty(duty):
+    from src.game_input import KeyboardAxes
+    now = [0.]
+    device = Mock()
+    transport = KeyboardAxes(device, clock=lambda: now[0])
+    transport.right_trigger_float(value_float=duty)
+    down_time, run, longest = 0., 0., 0.
+    for i in range(1, 1251):
+        now[0] = i*.008
+        transport.update()
+        if "w" in transport.held:
+            down_time += .008
+            run += .008
+            longest = max(longest, run)
+        else:
+            run = 0.
+    assert down_time/10 == pytest.approx(duty, abs=.015)
+    assert longest <= .080
+    assert any(call.args == ("w", True) for call in device.send.call_args_list)
+    transport.reset()
+    assert not transport.held
+    now[0] += 10
+    transport.update()
+    assert not transport.held  # no delayed catch-up burst
+
+
+def test_smooth_keyboard_direction_change_and_brake_neutralize_opposites():
+    from src.game_input import SmoothKeyboardController
+    now = [0.]
+    device = Mock()
+    ctl = SmoothKeyboardController(device, clock=lambda: now[0])
+    for i in range(1, 200):
+        now[0] = i*.008
+        ctl.drive(.25, 0, 0, -.5)
+        assert not {"a", "d"} <= ctl.pad.held
+    for i in range(200, 400):
+        now[0] = i*.008
+        ctl.drive(0, .3, 0, .5)
+        assert "w" not in ctl.pad.held
+        assert not {"a", "d"} <= ctl.pad.held
+    ctl.drive(0, 0, 0, 0, immediate=True)
+    assert not ctl.pad.held
+    assert all(v == 0 for v in ctl.pad.budget.values())
+
+
+def test_smooth_keyboard_does_not_require_virtual_driver():
+    from src.game_input import SmoothKeyboardController
+    ctl = SmoothKeyboardController(Mock())
+    assert ctl.backend == "keyboard_smooth"
+    ctl.write(0, 0, 0)
+    assert not ctl.pad.held

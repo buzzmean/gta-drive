@@ -384,7 +384,7 @@ def main(argv=None):
                                       lane_missing_since, taxi_state=mission.state.value,
                                       health=instruments.health, fuel=instruments.fuel,
                                       gps_angle=instruments.nav.gps_angle,
-                                      backend="vgamepad" if control.gamepad else "SendInput",
+                                      backend=getattr(control.gamepad, "backend", "vgamepad") if control.gamepad else "SendInput",
                                       stall_recovery=motion.stall_recovery, rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until, reverse_limit=cfg["driving"]["reverse_limit"],
                                       frame_id=frame_id, model_time=model_time)
                 trace.emit(sample, "desired", speed=speed, speed_source="rapidocr" if reading is not None else

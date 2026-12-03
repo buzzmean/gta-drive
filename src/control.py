@@ -168,12 +168,15 @@ class Control(AbstractContextManager):
     ever_active = False
 
     def __init__(self, report, *, prefer_gamepad=False, require_gamepad=False, analog_settings=None, window=None, progress=None):
-        from .game_input import open_gamepad
+        from .game_input import open_gamepad, SmoothKeyboardController
         from pynput import keyboard
         self.window, self.progress = window, progress
         self.keyboard = keyboard
         self.device = ScanKeyboard()
         self.gamepad = open_gamepad(required=require_gamepad, settings=analog_settings) if prefer_gamepad else None
+        if (analog_settings or {}).get("backend") == "keyboard_smooth":
+            self.gamepad = SmoothKeyboardController(self.device, settings=analog_settings)
+            print("Input backend: keyboard_smooth (scan-code taps, not analog gamepad).", flush=True)
         self.throttle_since_tick = False
         self.trace = None
         self.last_output = None
@@ -250,7 +253,10 @@ class Control(AbstractContextManager):
             if "s" in self.held-keys:
                 self.brake_guard.released()
             self.held = set(keys)
-            self.trace_output(backend="gamepad", gas=gas, brake=actual_lt if "s" in keys else 0., reverse=actual_lt if "reverse" in keys else 0., steer=steer)
+            emitted = {}
+            if getattr(self.gamepad, "backend", None) == "keyboard_smooth":
+                emitted["physical_keys"] = tuple(sorted(self.gamepad.pad.held | ({"space"} if "space" in keys else set())))
+            self.trace_output(backend=getattr(self.gamepad, "backend", "gamepad"), gas=gas, brake=actual_lt if "s" in keys else 0., reverse=actual_lt if "reverse" in keys else 0., steer=steer, **emitted)
             return
         for k in self.held-keys:
             self.device.send(k, False)

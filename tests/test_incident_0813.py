@@ -63,6 +63,21 @@ def calibrated_mission():
     return fsm
 
 
+def test_0832_join_road_uses_left_apron_even_when_far_curve_is_visible():
+    ai = Perception(ROOT/"models", cpu=True)
+    ai.auto_align = ai.require_taillights = True
+    scene = ai.analyze(cv2.imread(str(ROOT/"tests/fixtures/access_0832.jpg")))
+    from src.corridor import curved_pavement
+    assert scene.camera_issue is None
+    assert curved_pavement(scene, -1) and not curved_pavement(scene, 1)
+    planner = TaxiPlanner(load_config())
+    for i, speed in enumerate((0, 0, 0, 2, 4, 8)):
+        motion = planner.decide(scene, HUD_ROAD, Intent("join_road"), speed, i*.1)
+        if i >= 2:
+            assert 0 < motion.target <= 12
+            assert motion.steer < 0
+
+
 def test_moving_lamp_dropout_stops_motion_without_reentering_calibrate():
     fsm = calibrated_mission()
     sequence = [(0., None), (.1, "rear_lights_unconfirmed"), (.2, "rear_lights_unconfirmed"),

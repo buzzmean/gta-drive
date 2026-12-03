@@ -235,8 +235,12 @@ class TaxiPlanner:
         following = mode in ("drive", "join_road")
         lane = scene.lane
         offset = lane.lane_offset if lane else 0.
+        # JOIN_ROAD has no acquired lane: its offset points to visible asphalt,
+        # not displacement from an established lane. A visible far curve must
+        # not bypass near-ground access validation and invert this direction.
         parking_access = (mode == "join_road" and not self.strict_corridor and 0 not in available
-                          and not any(curved_pavement(scene, side) for side in available))
+                          and (abs(offset) > self.d["edge_return_offset"]
+                               or not any(curved_pavement(scene, side) for side in available)))
         if parking_access:
             access = [parking_side_candidate(scene, d) for d in (-1, 1)]
             available = {c.direction for c in access if c.state == Corridor.CONFIRMED}

@@ -465,7 +465,7 @@ def parking_side_candidate(scene, direction):
         return candidate
     from dataclasses import replace
     combined = np.maximum(scene.drivable_area, scene.access_road)
-    supported = _parking_side_candidate(replace(scene, drivable_area=combined), direction)
+    supported = _parking_side_candidate(replace(scene, drivable_area=combined, ego_mask=scene.access_ego_mask or scene.ego_mask), direction)
     if supported.state == Corridor.CONFIRMED:
         return Candidate(direction, Corridor.CONFIRMED, "appearance_supported_side_tube")
     return supported if supported.state == Corridor.BLOCKED else candidate
@@ -499,8 +499,10 @@ def _parking_side_candidate(scene, direction):
     half = round(.04*480)
     for y in range(near, far-1, -1):
         fraction = (y-far)/(near-far)
-        low = .08+.10*fraction if direction < 0 else lo
-        high = .92-.10*fraction if direction > 0 else hi
+        # Above the roof the path can converge toward the image centre.
+        # Every cross-section still requires observed vehicle-width pavement.
+        low = .08+.10*fraction if direction < 0 else lo - max(0., (roof-y/270)/.06)*.15
+        high = .92-.10*fraction if direction > 0 else hi + max(0., (roof-y/270)/.06)*.15
         allowed = (xs >= low*480) & (xs <= high*480)
         coverage = np.convolve(road[y].astype(float), np.ones(2*half+1)/(2*half+1), mode="same")
         # At most two source pixels lateral travel per row; no jump between

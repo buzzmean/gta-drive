@@ -92,6 +92,7 @@ class TaxiFSM:
         self.engine_attempted_order = None
         self.camera_calibrated = False
         self.camera_loss_frames = 0
+        self.rear_lights_missing_since = None
 
     def engine_guard(self, hud, speed, now, input_ready):
         if self.foot_active:
@@ -266,6 +267,7 @@ class TaxiFSM:
     def begin_camera_check(self):
         self.camera_calibrated = False
         self.camera_loss_frames = 0
+        self.rear_lights_missing_since = None
         self.reset_camera()
         if self.camera["auto_align"]:
             self.camera_phase = "CAMERA_ALIGN"
@@ -279,10 +281,18 @@ class TaxiFSM:
         self.cycle_view_now = False
         if self.camera_calibrated:
             self.camera_loss_frames = self.camera_loss_frames+1 if issue else 0
+            if issue != "rear_lights_unconfirmed":
+                self.rear_lights_missing_since = None
             if issue:
                 # Once driving has been authorized, loss of visual evidence
                 # must stop the car, not start another blind camera orbit.
-                if self.camera_loss_frames >= 3:
+                if issue == "rear_lights_unconfirmed":
+                    if self.rear_lights_missing_since is None:
+                        self.rear_lights_missing_since = now
+                    expired = now-self.rear_lights_missing_since >= self.camera["rear_lights_timeout_seconds"]
+                else:
+                    expired = self.camera_loss_frames >= 3
+                if expired:
                     return self.pause("camera_misaligned")
                 return Intent("camera_align")
         if not self.camera["auto_align"]:

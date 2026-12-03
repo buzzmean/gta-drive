@@ -20,6 +20,7 @@
     "continuous_search": true,
     "search_timeout_seconds": 20,
     "settle_seconds": 0.5,
+    "rear_lights_timeout_seconds": 0.8,
     "search_pause_seconds": 0.10,
     "mouse_step_units": 12,
     "mouse_step_interval": 0.008

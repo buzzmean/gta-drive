@@ -30,7 +30,7 @@ def test_calibrated_camera_loss_stops_without_another_orbit():
     for t in (0.,.1,.2): f.update(hud,0,t)
     assert f.camera_calibrated
     f.enter(State.DRIVE_TO_PICKUP,.3,'JOIN_ROAD')
-    for t in (.4,.5,.6):
+    for t in (.4,.5,.6,1.3):
         result=f.update(hud,0,t,camera_issue='rear_lights_unconfirmed')
         assert result.action is None
     assert f.state==State.PAUSED and f.pause_reason=='camera_misaligned'

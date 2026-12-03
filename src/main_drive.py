@@ -397,6 +397,9 @@ def main(argv=None):
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
+                           camera_loss_frames=mission.camera_loss_frames,
+                           rear_lights_missing_s=(None if mission.rear_lights_missing_since is None else
+                                                  max(0., mission_time-mission.rear_lights_missing_since)),
                            camera_search_units=worker.camera_units, camera_search_seconds=worker.camera_seconds,
                            dialog_open=instruments.dialog_open, menu_kind=instruments.menu_kind,
                            personal_work=instruments.personal_work, order_menu_active=mission.order_menu_active,

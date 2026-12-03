@@ -17,7 +17,8 @@
     "coarse_dx": 480,
     "fine_dx": 135,
     "max_attempts": 24,
-    "settle_seconds": 0.5
+    "settle_seconds": 0.5,
+    "mouse_step_interval": 0.025
   },
   "roi_format": "xyxy",
   "minimap_roi": [0.005, 0.700, 0.145, 0.950],

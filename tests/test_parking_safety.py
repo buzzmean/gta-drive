@@ -21,6 +21,58 @@ def aligned_config():
     return cfg
 
 
+def test_small_rear_lenses_without_yolo_box_are_recognized():
+    import cv2
+    from src.ai_perception import Perception
+    from src.taxi_fsm import TaxiFSM
+    root = Path(__file__).resolve().parents[1]
+    ai = Perception(root / "models", cpu=True)
+    ai.auto_align = ai.require_taillights = True
+    frame = cv2.imread(str(root / "tests/fixtures/camera_rear_small_0450.jpg"))
+    scene = ai.analyze(frame)
+    assert scene.ego_box is None
+    assert scene.camera_issue is None
+    mission = TaxiFSM(aligned_config())
+    assert mission.camera_guard("oblique_ego_view", 0).action == "camera_coarse"
+    for t in (1., 1.1):
+        assert mission.camera_guard(scene.camera_issue, t) == Intent("camera_align")
+        assert mission.camera_attempts == 1
+    assert mission.camera_guard(scene.camera_issue, 1.2) is None
+    mission = TaxiFSM(aligned_config())
+    mission.update(HUD_ROUTE, 0, 0, camera_issue="oblique_ego_view")
+    for t in (1., 1.1):
+        assert mission.update(HUD_ROUTE, 0, t, camera_issue=scene.camera_issue).action is None
+    accepted = mission.update(HUD_ROUTE, 0, 1.2, camera_issue=scene.camera_issue)
+    assert mission.control_ready and accepted.action == "/cmenu"
+    frame = cv2.imread(str(root / "tests/fixtures/camera_side_0555.jpg"))
+    assert ai.analyze(frame).camera_issue == "oblique_ego_view"
+
+
+@pytest.mark.parametrize("color,expected", [((20, 20, 160), True),
+                                          ((255, 255, 255), False),
+                                          ((30, 180, 230), False)])
+def test_small_lenses_remain_red_only(color, expected):
+    from src.corridor import third_person_issue
+    frame = np.zeros((540, 960, 3), np.uint8)
+    frame[360:366, 410:430] = color
+    frame[360:366, 530:550] = color
+    issue = third_person_issue(np.ones(frame.shape[:2], np.uint8), None, frame=frame)
+    assert (issue is None) == expected
+
+
+def test_near_axis_slows_rotation_without_authorizing_drive():
+    from src.taxi_fsm import TaxiFSM
+    scene = observation()
+    scene.ego_box = (74, 45, 126, 80)
+    assert scene.camera_near_axis
+    mission = TaxiFSM(aligned_config())
+    intent = mission.camera_guard("rear_lights_unconfirmed", 0, .8, scene.camera_near_axis)
+    assert intent == Intent("camera_align", "camera_fine")
+    assert not mission.control_ready
+    scene.ego_box = (40, 45, 160, 80)
+    assert not scene.camera_near_axis
+
+
 def test_live_side_view_requests_alignment_before_order():
     import cv2
     from src.ai_perception import Perception

@@ -174,7 +174,7 @@ class GameActions:
             move.value.mi.dwFlags = 0x0001
             move.value.mi.dx = round(dx*(i+1)/steps)-round(dx*i/steps)
             self._send(move)
-            sleep(.012)
+            self._hold(self.cfg["camera"]["mouse_step_interval"])
 
     def execute(self, action, frame, origin):
         if action in MOUSE_TURNS:

@@ -153,7 +153,7 @@ class TaxiFSM:
     def stationary_hud(self, hud, speed):
         return speed == 0
 
-    def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready):
+    def calibrate(self, hud, speed, now, camera_issue, lane_offset, input_ready, near_axis=False):
         blockers = []
         if not input_ready:
             blockers.append("input_not_ready")
@@ -170,7 +170,7 @@ class TaxiFSM:
         if valid and lane_offset is not None and abs(lane_offset) <= .20:
             self.next_camera_attempt = max(self.next_camera_attempt, now+self.camera["settle_seconds"])
         if camera_issue and input_ready and speed == 0 and not hud.dialog_open:
-            return self.camera_guard(camera_issue, now, lane_offset)
+            return self.camera_guard(camera_issue, now, lane_offset, near_axis)
         if self.ready_frames >= self.preflight["frames"]:
             self.control_ready = True
             self.reset_camera()
@@ -200,7 +200,7 @@ class TaxiFSM:
             self.camera_good_frames = 0
             self.next_camera_attempt = max(self.next_camera_attempt, now+self.camera["settle_seconds"])
 
-    def camera_guard(self, issue, now, lane_offset=None):
+    def camera_guard(self, issue, now, lane_offset=None, near_axis=False):
         self.cycle_view_now = False
         if not self.camera["auto_align"]:
             return None
@@ -230,7 +230,7 @@ class TaxiFSM:
             self.cycle_view_now = True
             self.view_ready_at = self.next_camera_attempt
             return Intent("camera_align", "cycle_camera")
-        fine = (issue not in ("oblique_ego_view", "rear_lights_unconfirmed")
+        fine = near_axis or (issue not in ("oblique_ego_view", "rear_lights_unconfirmed")
                 and lane_offset is not None and abs(lane_offset) <= .35)
         return Intent("camera_align", "camera_fine" if fine else "camera_coarse")
 
@@ -312,7 +312,7 @@ class TaxiFSM:
             return Intent("uturn", turn_direction=self.turn_direction)
         return Intent("drive")
 
-    def update(self, hud, speed, now, *, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, input_ready=True, fresh=True, vital_time=None):
+    def update(self, hud, speed, now, *, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, near_axis=False, input_ready=True, fresh=True, vital_time=None):
         self.stopped |= stop
         if self.stopped:
             self.control_ready = False
@@ -348,7 +348,7 @@ class TaxiFSM:
         if not fresh:
             return Intent("calibrate")
         if self.state == State.CALIBRATE:
-            return self.calibrate(hud, speed, now, camera_issue, lane_offset, input_ready)
+            return self.calibrate(hud, speed, now, camera_issue, lane_offset, input_ready, near_axis)
         if self.camera_phase == "FAILED":
             return Intent("camera_misaligned")
         confirmed = (event is not None and self.order_id > 0 and event.order_id == self.order_id
@@ -373,7 +373,7 @@ class TaxiFSM:
         visible = nav.gps_angle is not None
         if self.state == State.REFUEL:
             if self.phase in ("navigate", "queue"):
-                camera_intent = self.camera_guard(camera_issue, now, lane_offset)
+                camera_intent = self.camera_guard(camera_issue, now, lane_offset, near_axis)
                 if camera_intent:
                     return camera_intent
             return self.refuel(hud, stopped, now, on_road)
@@ -388,7 +388,7 @@ class TaxiFSM:
                 self.order_id += 1
                 self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
                 self.road_frames = 0
-                return self.camera_guard(camera_issue, now, lane_offset) or self.drive_intent(nav, on_road, now, speed)
+                return self.camera_guard(camera_issue, now, lane_offset, near_axis) or self.drive_intent(nav, on_road, now, speed)
             retry_ready = self.phase == "retry" and age >= self.t["empty_order_retry"]
             if (self.phase == "open" or retry_ready) and stopped:
                 self.order_line_seen = hud.nav.has_route_line
@@ -401,7 +401,7 @@ class TaxiFSM:
                 return self.phase_to("retry", now, "close_menu" if hud.dialog_open else None)
             return Intent()
         if self.on_delivery_leg or self.phase == "UTURN":
-            camera_intent = self.camera_guard(camera_issue, now, lane_offset)
+            camera_intent = self.camera_guard(camera_issue, now, lane_offset, near_axis)
             if camera_intent:
                 return camera_intent
         if self.phase == "UTURN":

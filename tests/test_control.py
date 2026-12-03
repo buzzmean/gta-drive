@@ -34,6 +34,40 @@ def test_pause_break_toggles_but_gta_screenshot_key_does_not():
     assert not control.active
 
 
+def test_camera_worker_stops_microsteps_on_fresh_visual_confirmation(monkeypatch):
+    from time import monotonic
+    from src.config import load_config
+    from src.game_input import GameActions, InputWorker
+    control = Mock()
+    control.input_allowed.return_value = True
+    started, resume = Event(), Event()
+    sent = []
+    monkeypatch.setattr(GameActions, "_send", staticmethod(
+        lambda event: sent.append(event.value.mi.dx)))
+
+    def wait_for_camera_frame(self, duration):
+        started.set()
+        assert resume.wait(2)
+        self._check()
+
+    monkeypatch.setattr(GameActions, "_hold", wait_for_camera_frame)
+    worker = InputWorker(control, load_config())
+    try:
+        worker.valid_until = monotonic()+2
+        worker.start("camera_coarse", None, None, 1)
+        assert started.wait(1)
+        # Capture/main thread remains free to observe a rear view mid-turn.
+        assert worker.poll() is None
+        worker.end_turn.set()
+        resume.set()
+        assert worker.pending.result(timeout=1) is True
+        assert worker.poll() is True
+        assert len(sent) == 1 and 0 < sent[0] <= 30
+    finally:
+        resume.set()
+        worker.close()
+
+
 def test_ocr_grace_uses_last_good_frame():
     speeds = SpeedHistory()
     assert speeds.update(20, 10.) == 20

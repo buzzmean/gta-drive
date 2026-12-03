@@ -78,7 +78,7 @@ def replay(path, times=None, *, config=None):
                                     # Freshness and gaps use the media clock t;
                                     # live deadlines remain in main_drive/Control.
                                     fresh=True,
-                                    camera_issue=scene.camera_issue,
+                                    camera_issue=scene.camera_issue, near_axis=scene.camera_near_axis,
                                     lane_offset=scene.lane.lane_offset if scene.lane else None)
             red = any(o.name == "traffic light" and red_signal(frame, o.box) for o in scene.objects)
             motion = planner.decide(scene, hud, intent, speed, t, red, recovery_enabled=mission.on_delivery_leg or mission.phase == "UTURN",

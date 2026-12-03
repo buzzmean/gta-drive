@@ -45,18 +45,23 @@ def paired_tail_lights(frame, box):
     crop = frame[max(0, y1):y2, max(0, x1):x2]
     if not crop.size:
         return False
-    body = cv2.resize(crop, (128, 80), interpolation=cv2.INTER_AREA)[36:76]
+    # Keep dim, thin lenses at sufficient resolution. Downsampling to 128px
+    # erased one lens on the real rear-view DVR as the camera zoomed out.
+    body = cv2.resize(crop, (256, 160), interpolation=cv2.INTER_AREA)[72:152]
     h, s, v = cv2.split(cv2.cvtColor(body, cv2.COLOR_BGR2HSV))
     b, g, r = cv2.split(body.astype(np.float32))
     red = (((h <= 9) | (h >= 170)) & (s >= 60) & (v >= 20)
            & (r > 1.30*g) & (r > 1.22*b))
     if red.mean() > .25:
         return False
-    stats = cv2.connectedComponentsWithStats(red.astype(np.uint8))[2][1:]
-    lenses = [(x+w/2, y+h/2) for x, y, w, h, area in stats
-              if 10 <= area <= 400 and w >= 5 and w >= h and w <= 45]
-    return any(lx < 67 and rx > 64 and 39 <= rx-lx <= 112 and abs(ly-ry) <= 9
-               for lx, ly in lenses for rx, ry in lenses)
+    red = cv2.morphologyEx(red.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+    stats = cv2.connectedComponentsWithStats(red)[2][1:]
+    lenses = [(x+w/2, y+h/2, area) for x, y, w, h, area in stats
+              if 16 <= area <= 1600 and w >= 10 and w >= h and w <= 90]
+    return any(lx < 134 and rx > 128 and 78 <= rx-lx <= 224
+               and abs((lx+rx)/2-128) < 48 and abs(ly-ry) <= 18
+               and .33 < la/ra < 3
+               for lx, ly, la in lenses for rx, ry, ra in lenses)
 
 
 def wide_rear_visible(frame, box):
@@ -85,9 +90,11 @@ def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_tai
     if require_taillights and frame is not None and (not box or not wide):
         # Without a YOLO box allow for third-person camera perspective either
         # side of the configured mask while still requiring both rear lenses.
-        body = box or (int((mask[0]-.10)*w), int(mask[1]*h),
-                       int((mask[2]+.10)*w), int(mask[3]*h))
-        if not paired_tail_lights(frame, body):
+        bodies = [box] if box else [
+            (int((.5-width/2)*w), int(mask[1]*h),
+             int((.5+width/2)*w), int(mask[3]*h))
+            for width in (mask[2]-mask[0]+.20, .36, .26, .18)]
+        if not any(paired_tail_lights(frame, body) for body in bodies):
             return "rear_lights_unconfirmed"
     far, near = third_person_rows(h, mask)
     front = road[far:near+1, int(.43*w):int(.57*w)]

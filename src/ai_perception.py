@@ -235,6 +235,16 @@ class Scene:
     def camera_misaligned(self):
         return self.camera_issue is not None
 
+    @property
+    def camera_near_axis(self):
+        """Only a cue to slow the search; never evidence that driving is safe."""
+        if self.ego_box is None:
+            return False
+        x1, y1, x2, y2 = self.ego_box
+        w = self.drivable_area.shape[1]
+        return bool(abs((x1+x2)/2-w/2) <= .08*w
+                    and .6 <= (x2-x1)/max(1, y2-y1) <= 1.8)
+
 
 class Perception:
     auto_align = False

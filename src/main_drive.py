@@ -174,7 +174,9 @@ def main(argv=None):
                 status = [f"speed {speed if speed is not None else '?'} km/h"]
                 if taxi:
                     view_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
-                    guard = mission.camera_guard(scene.camera_issue, view_time, scene.lane.lane_offset if scene.lane else None)
+                    guard = mission.camera_guard(scene.camera_issue, view_time,
+                                                 scene.lane.lane_offset if scene.lane else None,
+                                                 scene.camera_near_axis)
                     if guard:
                         status.append(guard.motion)
                         sample = Sample(captured, speed, speeds.last_valid, 0, 0, None, guard.motion,
@@ -282,8 +284,9 @@ def main(argv=None):
                     mission.invalidate()
                 before = copy(mission)
                 if turning and pending is not None:
-                    if scene.camera_issue is None:
+                    if scene.camera_issue is None or (pending[0] == "camera_coarse" and scene.camera_near_axis):
                         worker.end_turn.set()
+                    if scene.camera_issue is None:
                         mission.camera_good_frames = min(2, mission.camera_good_frames+1)
                     else:
                         mission.camera_good_frames = 0
@@ -293,7 +296,7 @@ def main(argv=None):
                     fsm_speed = reading if reading is None or mission.state in (State.CALIBRATE, State.TAKE_ORDER) else speed
                     intent = mission.update(instruments, fsm_speed, mission_time,
                                             on_road=planner.on_road(scene),
-                                            event=event, camera_issue=scene.camera_issue,
+                                            event=event, camera_issue=scene.camera_issue, near_axis=scene.camera_near_axis,
                                             vital_time=captured, input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
                                             lane_offset=scene.lane.lane_offset if scene.lane else None,
                                             accepted=receipts is not None and receipts.accepted(mission.order_id+1, captured))
@@ -364,7 +367,7 @@ def main(argv=None):
                                                mission.calibrate_blockers) if mission.state == State.CALIBRATE else [],
                            ready_frames=mission.ready_frames, hp=instruments.health, fuel=instruments.fuel,
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
-                           camera_good_frames=mission.camera_good_frames,
+                           camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,
@@ -382,6 +385,16 @@ def main(argv=None):
                 if action:
                     if action == "close_menu" and not instruments.dialog_open:
                         continue
+                    if action in MOUSE_TURNS:
+                        # Bounded, overwritten slots preserve rejected views for
+                        # diagnosis even when NVIDIA recording is not running.
+                        folder = args.tick_log.parent / "camera-align"
+                        folder.mkdir(parents=True, exist_ok=True)
+                        diagnostic = folder / f"attempt-{mission.camera_attempts:02d}.jpg"
+                        cv2.imwrite(str(diagnostic), frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                        print(f"CAMERA_ALIGN {mission.camera_attempts}/{cfg['camera']['max_attempts']} "
+                              f"action={action} issue={scene.camera_issue} "
+                              f"near_axis={scene.camera_near_axis} frame={diagnostic}", flush=True)
                     if monotonic()-captured > .6:
                         mission = before
                         mission.invalidate()

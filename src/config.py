@@ -72,11 +72,13 @@ def load_config(path=DEFAULT_CONFIG):
     camera.setdefault("fine_dx", 135)
     camera.setdefault("max_attempts", 24 if camera["mode"] == "third_person" else 5)
     camera.setdefault("settle_seconds", .5)
+    camera.setdefault("mouse_step_interval", .025)
     if not (camera["mode"] in ("hood", "third_person")
             and type(camera["max_attempts"]) is int and 1 <= camera["max_attempts"] <= 32
             and all(type(camera[k]) is int for k in ("fine_dx", "coarse_dx"))
             and 0 < camera["fine_dx"] < camera["coarse_dx"] <= 1000
-            and .3 <= camera["settle_seconds"] <= 2):
+            and .3 <= camera["settle_seconds"] <= 2
+            and .01 <= camera["mouse_step_interval"] <= .05):
         raise ValueError("Invalid camera alignment settings")
     d = config["driving"]
     if not (.15 < d.setdefault("edge_return_offset", .35) < 1

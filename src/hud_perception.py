@@ -35,6 +35,31 @@ def vehicle_hud_visible(frame):
     return bool(score >= .65)
 
 
+def engine_running(frame):
+    """Amazing HUD: a shaped green engine is on, a shaped grey engine is off."""
+    if not vehicle_hud_visible(frame):
+        return None
+    h, w = frame.shape[:2]
+    roi = frame[round(h*1000/1080):round(h*1042/1080), round(w*1690/1920):round(w*1748/1920)]
+    roi = cv2.resize(roi, (58, 42))
+    hue, sat, value = cv2.split(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV))
+    green = (hue >= 35) & (hue <= 90) & (sat >= 80) & (value >= 90)
+    template = hud_template("engine_icon.png")
+    th, tw = template.shape
+    best = (0., None)
+    for level in (100, 140, 180):
+        grey = (sat <= 70) & (value >= level)
+        mask = (green | grey).astype(np.uint8)*255
+        _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(mask, template, cv2.TM_CCOEFF_NORMED))
+        support = template > 0
+        on = green[y:y+th, x:x+tw][support].mean()
+        off = grey[y:y+th, x:x+tw][support].mean()
+        state = True if on >= .85 else False if off >= .85 else None
+        if score > best[0]:
+            best = score, state
+    return best[1] if best[0] >= .70 else None
+
+
 def color_mask(image, bounds):
     return cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), tuple(bounds[0]), tuple(bounds[1]))
 
@@ -220,6 +245,7 @@ class HUD:
     foot: FootView = FootView()
     menu_kind: str | None = None
     personal_work: bool | None = None
+    engine_running: bool | None = None
 
 
 def taxi_menu_observation(frame):
@@ -400,4 +426,4 @@ class HUDPerception:
                    self.pumps(frame, objects) if find_pumps else (),
                    self.available_order(frame) if find_orders else None,
                    bool(kind) or (find_dialog and central_dialog_visible(frame)),
-                   menu_kind=kind, personal_work=personal_work)
+                   menu_kind=kind, personal_work=personal_work, engine_running=engine_running(frame))

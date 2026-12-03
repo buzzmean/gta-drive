@@ -645,9 +645,11 @@ def test_macro_scan_codes_coordinate_origin_and_cancellation(config):
     m._key = Mock()
     m.send_chat_command("/gps")
     assert m._key.call_args_list == [call(0x40, on_down=m.chat_open.set), *(call(ord(c),unicode=True) for c in "/gps"), call(0x1C, on_down=m.chat_open.clear)]
+    m.send_chat_command = Mock()
     m.toggle_engine()
+    m.send_chat_command.assert_called_once_with("/en")
     m.enter_exit_car()
-    assert m._key.call_args_list[-2:] == [call(0x1D),call(0x21)]
+    assert m._key.call_args_list[-1:] == [call(0x21)]
     m.click_left = Mock()
     m.execute("full_tank", np.zeros((100,200,3)), (-200,100))
     x,y = config["ui_clicks"]["full_tank"]

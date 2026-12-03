@@ -219,8 +219,8 @@ def main(argv=None):
                         mission.pause("camera_misaligned")
                         control.pause(mission.pause_reason, epoch)
                         continue
-                    if not completed and action == "exit_enter":
-                        mission.pause("vehicle_input_uncertain")
+                    if not completed and action in ("exit_enter", "engine"):
+                        mission.pause("engine_input_uncertain" if action == "engine" else "vehicle_input_uncertain")
                         control.pause(mission.pause_reason, epoch)
                     elif not completed:
                         mission = snapshot
@@ -284,7 +284,9 @@ def main(argv=None):
                     control.submit(sample)
                     continue
                 worker.valid_until = captured + .6
-                if pending is not None and not turning and pending[0] != "close_chat" and ((ai.auto_align and scene.camera_issue and not mission.order_menu_active) or
+                if pending is not None and pending[0] == "engine" and reading != 0:
+                    worker.cancelled.set()
+                if pending is not None and not turning and pending[0] != "close_chat" and ((ai.auto_align and scene.camera_issue and not mission.order_menu_active and pending[0] != "engine") or
                         (mission.state == State.TAKE_ORDER and not mission.stationary_hud(instruments, reading))):
                     worker.cancelled.set()
                     mission.invalidate()
@@ -388,6 +390,7 @@ def main(argv=None):
                            camera_search_units=worker.camera_units, camera_search_seconds=worker.camera_seconds,
                            dialog_open=instruments.dialog_open, menu_kind=instruments.menu_kind,
                            personal_work=instruments.personal_work, order_menu_active=mission.order_menu_active,
+                           engine_running=instruments.engine_running, engine_start_pending=mission.engine_wait is not None,
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,

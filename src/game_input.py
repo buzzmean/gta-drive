@@ -135,7 +135,7 @@ class GameActions:
         self.tap_menu("enter")
 
     def toggle_engine(self):
-        self._key(0x1D)
+        self.send_chat_command("/en")
 
     def enter_exit_car(self):
         self._key(0x21)

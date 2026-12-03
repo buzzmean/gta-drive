@@ -84,6 +84,42 @@ class TaxiFSM:
         self.camera = config["camera"]
         self.reset_camera()
         self.road_frames = 0
+        self.engine_frames = 0
+        self.engine_stamp = None
+        self.engine_wait = None
+        self.engine_attempted_order = None
+
+    def engine_guard(self, hud, speed, now, input_ready):
+        if self.foot_active:
+            return None
+        leg = "recipient" if self.state == State.DRIVE_TO_DROPOFF else "sender"
+        if (self.engine_wait is None and hud.destination and hud.destination.leg == leg and hud.destination.metres is not None
+                and hud.destination.metres <= 10):
+            return None  # The reference legitimately stops the engine at the recipient.
+        if self.engine_stamp is None or not 0 < now-self.engine_stamp <= .6:
+            self.engine_frames = 0
+        self.engine_stamp = now
+        if self.engine_wait is not None:
+            self.engine_frames = self.engine_frames+1 if hud.engine_running is True else 0
+            if self.engine_frames >= 3:
+                self.engine_wait = None
+                self.engine_frames = 0
+                return None
+            if now-self.engine_wait >= 5.:
+                return self.pause("engine_start_unconfirmed")
+            return Intent("engine_check")
+        if hud.engine_running is not False:
+            self.engine_frames = 0
+            return None
+        self.engine_frames = self.engine_frames+1 if speed == 0 and not hud.dialog_open else 0
+        if self.engine_frames >= 3 and input_ready:
+            if self.engine_attempted_order == self.order_id:
+                return self.pause("engine_start_unconfirmed")
+            self.engine_attempted_order = self.order_id
+            self.engine_wait = now
+            self.engine_frames = 0
+            return Intent("engine_check", "engine")
+        return Intent("engine_check")
 
     def pause(self, reason):
         if self.state != State.PAUSED:
@@ -407,7 +443,9 @@ class TaxiFSM:
                 self.order_id += 1
                 self.enter(State.DRIVE_TO_PICKUP, now, "JOIN_ROAD")
                 self.road_frames = 0
-                return self.camera_guard(camera_issue, now, lane_offset, near_axis) or self.drive_intent(nav, on_road, now, speed)
+                return (self.camera_guard(camera_issue, now, lane_offset, near_axis)
+                        or self.engine_guard(hud, speed, now, input_ready)
+                        or self.drive_intent(nav, on_road, now, speed))
             retry_ready = self.phase == "retry" and age >= self.t["empty_order_retry"]
             if (self.phase == "open" or retry_ready) and stopped:
                 self.order_line_seen = hud.nav.has_route_line
@@ -452,6 +490,9 @@ class TaxiFSM:
             else:
                 return Intent("uturn", turn_direction=self.turn_direction)
         if self.on_delivery_leg:
+            engine_intent = self.engine_guard(hud, speed, now, input_ready)
+            if engine_intent:
+                return engine_intent
             self.observe_motion(speed, now)
             if not self.arrival_armed:
                 return self.drive_intent(nav, on_road, now, speed)
@@ -497,6 +538,8 @@ class TaxiFSM:
 
     @property
     def expected_observation(self):
+        if self.engine_wait is not None:
+            return "green_engine_indicator"
         return {"verify_exit": "person_and_vehicle_hud_absent", "walk_to_recipient": "paid",
                 "return_to_car": "own_car_near", "verify_seated": "vehicle_hud_restored",
                 "deliver": "paid", "confirm": "order_accepted",

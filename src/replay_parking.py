@@ -28,6 +28,7 @@ def replay(path, times=None, *, config=None):
     ai.require_taillights = cfg["camera"]["require_taillights"]
     ai.axial_profile = cfg["camera"]["axial_profile"]
     ai.axial_tolerance = cfg["camera"]["axial_tolerance"]
+    ai.max_body_aspect = cfg["camera"]["max_body_aspect"]
     ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
     sensors, meter = HUDPerception(cfg), Speedometer()
     meter.warm_up()
@@ -84,6 +85,7 @@ def replay(path, times=None, *, config=None):
                                     # live deadlines remain in main_drive/Control.
                                     fresh=True,
                                     camera_issue=scene.camera_issue, near_axis=scene.camera_near_axis,
+                                    camera_body_aspect=scene.camera_body_aspect,
                                     lane_offset=scene.lane.lane_offset if scene.lane else None)
             red = any(o.name == "traffic light" and red_signal(frame, o.box) for o in scene.objects)
             motion = planner.decide(scene, hud, intent, speed, t, red, recovery_enabled=mission.on_delivery_leg or mission.phase == "UTURN",

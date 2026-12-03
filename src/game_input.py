@@ -138,7 +138,8 @@ def open_gamepad(factory=None, *, required=False, settings=None):
         return None
 
 
-MOUSE_TURNS = ("camera_coarse", "camera_fine", "camera_axis_left", "camera_axis_right")
+MOUSE_TURNS = ("camera_coarse", "camera_fine", "camera_axis_left", "camera_axis_right",
+               "camera_pitch_positive", "camera_pitch_negative")
 
 
 class ActionCancelled(Exception):
@@ -260,24 +261,27 @@ class GameActions:
         self._send(move)
         self._mouse(0x02, 0x04)
 
-    def turn_camera(self, dx):
+    def turn_camera(self, dx, dy=0):
         from pynput._util.win32 import INPUT
         step = self.cfg["camera"]["mouse_step_units"]
-        steps = max(1, (abs(dx)+step-1)//step)
+        steps = max(1, (max(abs(dx),abs(dy))+step-1)//step)
         for i in range(steps):
             self._check()
             move = INPUT(type=INPUT.MOUSE)
             move.value.mi.dwFlags = 0x0001
             move.value.mi.dx = round(dx*(i+1)/steps)-round(dx*i/steps)
+            move.value.mi.dy = round(dy*(i+1)/steps)-round(dy*i/steps)
             self._send(move)
             account = getattr(self, "camera_account", None)
             if account is not None:
-                account(abs(move.value.mi.dx))
+                account(abs(move.value.mi.dx)+abs(move.value.mi.dy))
             self._hold(self.cfg["camera"]["mouse_step_interval"])
 
     def execute(self, action, frame, origin):
         if action in MOUSE_TURNS:
-            if action in ("camera_axis_left", "camera_axis_right"):
+            if action in ("camera_pitch_positive","camera_pitch_negative"):
+                self.turn_camera(0,self.cfg["camera"]["pitch_dy"]*(1 if action.endswith("positive") else -1))
+            elif action in ("camera_axis_left", "camera_axis_right"):
                 self.turn_camera(self.cfg["camera"]["fine_dx"] * (-1 if action.endswith("left") else 1))
             elif self.cfg["camera"]["continuous_search"] and self.camera_feedback is not None:
                 self.search_camera()

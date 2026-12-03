@@ -225,7 +225,9 @@ class TaxiPlanner:
             return Motion(reason=reason)
 
         if intent.motion in ("low_hp", "damage_stop", "fuel_critical", "fuel_low_after_order",
-                             "window_lost", "stuck_unrecoverable", "no_progress_timeout", "camera_align", "camera_misaligned", "input_pending", "calibrate", "engine_check"):
+                             "window_lost", "stuck_unrecoverable", "no_progress_timeout", "camera_align", "camera_misaligned",
+                             "camera_axis_unconfirmed", "camera_pitch_unconfirmed", "route_destination_reached",
+                             "input_pending", "calibrate", "engine_check"):
             return stop(intent.motion)
         if scene.camera_misaligned and intent.motion != "stop":
             return stop("camera_misaligned")

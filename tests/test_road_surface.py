@@ -97,4 +97,4 @@ def test_measured_zoomed_body_filter_preserves_real_traffic_and_people():
     ai.auto_align = ai.require_taillights = True
     ai.axial_profile = "dark_body"
     scene = ai.analyze(cv2.imread(str(ROOT/"tests/fixtures/zoomed_rear_0450_110.jpg")))
-    assert scene.camera_issue is None and not scene.objects
+    assert scene.camera_issue == "camera_pitch_low" and not scene.objects

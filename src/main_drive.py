@@ -106,6 +106,7 @@ def main(argv=None):
         ai.require_taillights = cfg["camera"]["require_taillights"]
         ai.axial_profile = cfg["camera"]["axial_profile"]
         ai.axial_tolerance = cfg["camera"]["axial_tolerance"]
+        ai.max_body_aspect = cfg["camera"]["max_body_aspect"]
         ai.ego_mask = tuple(cfg["camera"]["ego_mask_xyxy"])
         taxi_hud = HUDPerception(cfg)
         vitals = VitalFilter()
@@ -195,6 +196,7 @@ def main(argv=None):
                 camera_history.append((frame.copy(),dict(frame_id=frame_id,captured_s=captured,
                     camera_issue=scene.camera_issue,camera_raw_issue=scene.camera_raw_issue,
                     camera_axis_error=scene.camera_axis_error,rear_lamps_confirmed=scene.rear_lamps_confirmed,
+                    camera_body_aspect=scene.camera_body_aspect,
                     rear_view_tracked=scene.rear_view_tracked,rear_tracking_inliers=scene.rear_tracking_inliers,
                     tracking_enabled=ai.allow_rear_tracking,speed=reading)))
             else:
@@ -224,7 +226,7 @@ def main(argv=None):
                     view_time = capture.cap.get(cv2.CAP_PROP_POS_MSEC)/1000 if args.video else captured
                     guard = mission.camera_guard(scene.camera_issue, view_time,
                                                  scene.lane.lane_offset if scene.lane else None,
-                                                 scene.camera_near_axis)
+                                                 scene.camera_near_axis, body_aspect=scene.camera_body_aspect)
                     if guard:
                         status.append(guard.motion)
                         sample = Sample(captured, speed, speeds.last_valid, 0, 0, None, guard.motion,
@@ -338,19 +340,22 @@ def main(argv=None):
                     mission.invalidate()
                 before = copy(mission)
                 if turning and pending is not None:
+                    aligned_view = scene.camera_issue is None
+                    if pending[0].startswith("camera_pitch_"):
+                        aligned_view = aligned_view and scene.camera_body_aspect is not None and scene.camera_body_aspect <= cfg["camera"]["pitch_target_aspect"]
                     if scene.camera_near_axis:
                         worker.slow_turn.set()
                     else:
                         worker.slow_turn.clear()
-                    if scene.camera_issue is None:
+                    if aligned_view:
                         worker.end_turn.set()
-                    elif pending[0] in ("camera_coarse", "camera_fine") and scene.camera_issue in ("rear_axis_left", "rear_axis_right", "rear_axis_unconfirmed"):
+                    elif pending[0] in ("camera_coarse", "camera_fine") and scene.camera_issue in ("rear_axis_left", "rear_axis_right", "rear_axis_unconfirmed", "camera_pitch_low"):
                         worker.end_turn.set()
                     elif not cfg["camera"]["continuous_search"] and pending[0] == "camera_coarse" and scene.camera_near_axis:
                         worker.end_turn.set()
                     if reading != 0 or instruments.dialog_open:
                         worker.cancelled.set()
-                    if scene.camera_issue is None:
+                    if aligned_view:
                         mission.camera_good_frames = min(2, mission.camera_good_frames+1)
                     else:
                         mission.camera_good_frames = 0
@@ -361,6 +366,7 @@ def main(argv=None):
                     intent = mission.update(instruments, fsm_speed, mission_time,
                                             on_road=planner.on_road(scene, joining=mission.phase == "JOIN_ROAD"),
                                             event=event, camera_issue=scene.camera_issue, near_axis=scene.camera_near_axis,
+                                            camera_body_aspect=scene.camera_body_aspect,
                                             vital_time=captured, input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
                                             lane_offset=scene.lane.lane_offset if scene.lane else None,
                                             accepted=receipts is not None and receipts.accepted(mission.order_id+1, captured))
@@ -442,6 +448,8 @@ def main(argv=None):
                            lane=sample.lane, ego_box=scene.ego_box, ego_tracked=scene.ego_tracked,
                            camera_good_frames=mission.camera_good_frames, camera_near_axis=scene.camera_near_axis,
                            camera_axis_error=scene.camera_axis_error,
+                           camera_body_aspect=scene.camera_body_aspect, camera_pitch_attempts=mission.camera_pitch_attempts,
+                           camera_pitch_active=mission.camera_pitch_active,
                            route_path=instruments.nav.route_path[::max(1,len(instruments.nav.route_path)//16)],
                            visual_motion_per_s=flow_per_s, route_only=mission.route_only,
                            refined_road_ratio=scene.refined_road_ratio,

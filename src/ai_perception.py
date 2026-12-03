@@ -263,6 +263,7 @@ class Scene:
     camera_axis_error: float | None = None
     refined_road_ratio: float = 0.
     rear_lamps_confirmed: bool = False
+    camera_body_aspect: float | None = None
 
     @property
     def camera_misaligned(self):
@@ -285,6 +286,7 @@ class Perception:
     surface = None
     axial_profile = None
     axial_tolerance = .025
+    max_body_aspect = 1.65
     allow_rear_tracking = False
     auto_align = False
     require_taillights = False
@@ -354,11 +356,18 @@ class Perception:
                                    self.require_taillights, warm=self.allow_rear_tracking) if self.auto_align else None
         rear_confirmed = bool(self.auto_align and self.require_taillights and issue is None)
         axis, observed_body = (rear_body_profile(frame) if self.auto_align and self.axial_profile == "dark_body" else (None,None))
+        aspect = ((observed_body[2]-observed_body[0])/max(1,observed_body[3]-observed_body[1])
+                  if observed_body is not None else None)
+        front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
+        low_pitch = bool(aspect is not None and aspect > self.max_body_aspect
+                         and front.size and front.mean() < .15)
         if issue is None and self.axial_profile == "dark_body":
             if axis is None:
                 issue = "rear_axis_unconfirmed"
             elif abs(axis) > self.axial_tolerance:
                 issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
+            elif low_pitch:
+                issue = "camera_pitch_low"
         raw_issue = issue
         if self.auto_align and self.require_taillights:
             issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking,
@@ -371,6 +380,11 @@ class Perception:
                 issue = "rear_axis_left" if axis > 0 else "rear_axis_right"
             if issue is None:
                 objects = exclude_observed_body(objects, observed_body)
+                if low_pitch:
+                    issue = "camera_pitch_low"
+                    self.rear_view.reference = None
+        if issue == "camera_pitch_low" and rear_confirmed:
+            objects = exclude_observed_body(objects, observed_body)
         refined_ratio = 0.
         if self.surface is not None and issue is None:
             front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
@@ -385,6 +399,7 @@ class Perception:
         scene.camera_axis_error = axis
         scene.refined_road_ratio = refined_ratio
         scene.rear_lamps_confirmed = rear_confirmed
+        scene.camera_body_aspect = aspect
         if self.auto_align and self.require_taillights:
             scene.rear_view_tracked = self.rear_view.tracked
             scene.rear_tracking_inliers = self.rear_view.inliers

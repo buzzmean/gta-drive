@@ -263,17 +263,25 @@ class TaxiFSM:
         return Intent("calibrate")
 
     def reset_camera(self):
+        self.camera_pitch_active = False
+        self.camera_observed_aspect = None
+        self.camera_pitch_sign = getattr(self,"camera_pitch_sign",1)
+        self.camera_pitch_attempts = 0
+        self.camera_pitch_previous = None
+        self.camera_pitch_reversed = False
+        self.camera_pitch_missing_since = None
         self.camera_unknown_since = None
         self.camera_phase = "CHECK"
         self.camera_attempts = self.camera_good_frames = 0
         self.next_camera_attempt = self.view_ready_at = float("-inf")
         self.cycle_view_now = False
 
-    def begin_camera_check(self):
+    def begin_camera_check(self, *, pitch=False):
         self.camera_calibrated = False
         self.camera_loss_frames = 0
         self.rear_lights_missing_since = None
         self.reset_camera()
+        self.camera_pitch_active = pitch
         if self.camera["auto_align"]:
             self.camera_phase = "CAMERA_ALIGN"
 
@@ -282,7 +290,11 @@ class TaxiFSM:
             self.camera_good_frames = 0
             self.next_camera_attempt = max(self.next_camera_attempt, now+self.camera["settle_seconds"])
 
-    def camera_guard(self, issue, now, lane_offset=None, near_axis=False):
+    def camera_guard(self, issue, now, lane_offset=None, near_axis=False, *, body_aspect=None):
+        aspect = body_aspect if body_aspect is not None else self.camera_observed_aspect
+        if issue == "camera_pitch_low" and not self.camera_calibrated:
+            self.camera_pitch_active = True
+        issue = self.camera_working_issue(issue,aspect)
         self.cycle_view_now = False
         if self.camera_calibrated:
             self.camera_loss_frames = self.camera_loss_frames+1 if issue else 0
@@ -298,12 +310,12 @@ class TaxiFSM:
                 else:
                     expired = self.camera_loss_frames >= 3
                 if expired:
-                    if issue in ("rear_axis_left", "rear_axis_right") and self.camera_realignments < 2:
+                    if issue in ("rear_axis_left", "rear_axis_right", "camera_pitch_low") and self.camera_realignments < 2:
                         self.camera_realignments += 1
                         # Preserve order/leg; CALIBRATE first waits for fresh
                         # zero speed, then permits the bounded camera worker.
                         self.invalidate()
-                        self.begin_camera_check()
+                        self.begin_camera_check(pitch=issue == "camera_pitch_low")
                         return Intent("camera_align")
                     return self.pause("camera_misaligned")
                 return Intent("camera_align")
@@ -313,13 +325,21 @@ class TaxiFSM:
             return Intent("camera_misaligned")
         if now < self.view_ready_at:
             return Intent("camera_align")
+        if self.camera_pitch_attempts and issue not in (None,"camera_pitch_low"):
+            # A pitch correction must never turn into a blind horizontal orbit.
+            if self.camera_pitch_missing_since is None:
+                self.camera_pitch_missing_since = now
+            if now-self.camera_pitch_missing_since >= 2.:
+                return self.pause("camera_pitch_unconfirmed")
+            return Intent("camera_align")
+        self.camera_pitch_missing_since = None
         if issue == "rear_axis_unconfirmed":
             # Rear lamps already establish the rear hemisphere. An unknown
             # silhouette supplies NO direction for further rotation.
             self.camera_good_frames = 0
             if self.camera_unknown_since is None:
                 self.camera_unknown_since = now
-            if now-self.camera_unknown_since >= 1.:
+            if now-self.camera_unknown_since >= (3. if self.camera_realignments else 1.):
                 return self.pause("camera_axis_unconfirmed")
             return Intent("camera_align")
         self.camera_unknown_since = None
@@ -331,6 +351,23 @@ class TaxiFSM:
                     return Intent("camera_align")
             self.reset_camera()
             return None
+        if issue == "camera_pitch_low":
+            self.camera_good_frames = 0
+            self.camera_phase = "CAMERA_ALIGN"
+            if now < self.next_camera_attempt:
+                return Intent("camera_align")
+            if self.camera_pitch_attempts >= self.camera["pitch_attempts"] or aspect is None:
+                return self.pause("camera_pitch_unconfirmed")
+            if self.camera_pitch_previous is not None and not self.camera_pitch_reversed:
+                improvement = self.camera_pitch_previous-aspect
+                if improvement < -.04 or (self.camera_pitch_attempts >= 2 and improvement < .015):
+                    self.camera_pitch_sign *= -1
+                    self.camera_pitch_reversed = True
+            self.camera_pitch_previous = aspect
+            self.camera_pitch_attempts += 1
+            self.camera_attempts += 1
+            self.next_camera_attempt = now+self.camera["settle_seconds"]
+            return Intent("camera_align","camera_pitch_positive" if self.camera_pitch_sign > 0 else "camera_pitch_negative")
         self.last_moving = self.behind_since = None
         self.road_frames = self.camera_good_frames = 0
         self.camera_phase = "CAMERA_ALIGN"
@@ -354,6 +391,14 @@ class TaxiFSM:
         fine = near_axis or (issue not in ("oblique_ego_view", "rear_lights_unconfirmed")
                 and lane_offset is not None and abs(lane_offset) <= .35)
         return Intent("camera_align", "camera_fine" if fine else "camera_coarse")
+
+    def camera_working_issue(self, issue, aspect):
+        if issue is None and self.camera_pitch_active and aspect is None:
+            return "rear_axis_unconfirmed"
+        if (issue is None and self.camera_pitch_active and aspect is not None
+                and aspect > self.camera["pitch_target_aspect"]):
+            return "camera_pitch_low"
+        return issue
 
     def phase_to(self, phase, now, action=None):
         self.phase, self.since = phase, now
@@ -433,7 +478,9 @@ class TaxiFSM:
             return Intent("uturn", turn_direction=self.turn_direction)
         return Intent("drive")
 
-    def update(self, hud, speed, now, *, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, near_axis=False, input_ready=True, fresh=True, vital_time=None):
+    def update(self, hud, speed, now, *, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, near_axis=False, input_ready=True, fresh=True, vital_time=None, camera_body_aspect=None):
+        self.camera_observed_aspect = camera_body_aspect
+        camera_issue = self.camera_working_issue(camera_issue,camera_body_aspect)
         self.stopped |= stop
         if self.stopped:
             self.control_ready = False

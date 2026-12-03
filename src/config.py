@@ -77,6 +77,15 @@ def load_config(path=DEFAULT_CONFIG):
     camera.setdefault("strict_corridor", False)
     camera.setdefault("axial_profile", "dark_body")
     camera.setdefault("axial_tolerance", .025)
+    camera.setdefault("max_body_aspect", 1.65)
+    camera.setdefault("pitch_target_aspect", 1.40)
+    camera.setdefault("pitch_dy", 80)
+    camera.setdefault("pitch_attempts", 6)
+    if (not 1.3 <= camera["max_body_aspect"] <= 2.
+            or not 1.1 <= camera["pitch_target_aspect"] < camera["max_body_aspect"]
+            or type(camera["pitch_dy"]) is not int or not 20 <= camera["pitch_dy"] <= 150
+            or type(camera["pitch_attempts"]) is not int or not 1 <= camera["pitch_attempts"] <= 8):
+        raise ValueError("Invalid camera pitch limits")
     if camera["axial_profile"] not in (None, "dark_body") or not .01 <= camera["axial_tolerance"] <= .04:
         raise ValueError("Invalid camera axial profile")
     camera.setdefault("continuous_search", True)

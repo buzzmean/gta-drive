@@ -51,17 +51,46 @@ def engine_running(frame):
     template = hud_template("engine_icon.png")
     th, tw = template.shape
     best = (0., None)
+    locations = set()
     for level in (100, 140, 180):
         grey = (sat <= 70) & (value >= level)
         mask = (green | grey).astype(np.uint8)*255
         _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(mask, template, cv2.TM_CCOEFF_NORMED))
+        locations.add((x, y))
         support = template > 0
         on = green[y:y+th, x:x+tw][support].mean()
         off = grey[y:y+th, x:x+tw][support].mean()
         state = True if on >= .85 else False if off >= .85 else None
         if score > best[0]:
             best = score, state
-    return best[1] if best[0] >= .70 else None
+    if best[0] >= .70:
+        return best[1]
+    # White road paint beneath the translucent HUD can obscure the negative
+    # template background. Require the actual icon boundary, not grey pixels.
+    grey_image = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    _, _, _, location = cv2.minMaxLoc(cv2.matchTemplate(grey_image, template, cv2.TM_CCOEFF_NORMED))
+    locations.add(location)
+    support = template > 0
+    boundaries = []
+    for dy, dx in ((0,1),(0,-1),(1,0),(-1,0)):
+        edge = support & ~np.roll(support, (dy,dx), (0,1))
+        edge[[0,-1]] = False
+        edge[:,[0,-1]] = False
+        yy, xx = np.where(edge)
+        boundaries.append((yy,xx,dy,dx))
+    for x,y in locations:
+        patch = grey_image[y:y+th,x:x+tw].astype(np.float32)
+        differences = np.concatenate([patch[yy,xx]-patch[yy-dy,xx-dx]
+                                      for yy,xx,dy,dx in boundaries])
+        if (len(differences) and (differences > 10).mean() >= .70
+                and np.median(differences) >= 15):
+            on = green[y:y+th,x:x+tw][support].mean()
+            off = ((sat <= 70) & (value >= 90))[y:y+th,x:x+tw][support].mean()
+            if on >= .85:
+                return True
+            if off >= .85:
+                return False
+    return None
 
 
 def color_mask(image, bounds):

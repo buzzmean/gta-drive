@@ -168,22 +168,23 @@ def test_repair_priority_resume_and_cooldown(config):
 
 @pytest.mark.parametrize("urgent,by_timeout", [(True, False), (False, True)])
 def test_station_queue_fill_and_restore(config, urgent, by_timeout):
+    config["refuel"]["enabled"] = True
     f = calibrated(config)
     f.enter(State.TAKE_ORDER, 0)
     if urgent:
         f.enter(State.DRIVE_TO_DROPOFF, 0)
-        f.update(replace(ROAD, fuel=.14), 30, 0)
+        f.update(replace(ROAD, fuel=.11), 30, 0)
         assert f.state == State.DRIVE_TO_DROPOFF
         # Exercise restoration of an existing refuelling mission.
         f.job = f.state
         f.enter(State.REFUEL, .5)
-    low = replace(ROAD, fuel=.14)
+    low = replace(ROAD, fuel=.11)
     assert f.update(low, 0, 1).action == "/gps"
     assert f.state == State.REFUEL
     assert f.update(low, 0, 2).action == "nearest_places"
     assert f.update(low, 0, 2.39).action is None
     assert f.update(low, 0, 2.401).action == "menu_enter"
-    assert f.update(low, 0, 3.8).motion == "stop"  # old job GPS still visible
+    assert f.update(low, 0, 3.8).motion == "drive"  # a line after station selection confirms navigation
     assert f.update(replace(low, nav=Navigation(-.55)), 0, 4).motion == "drive"
     occupied = replace(ZONE, pumps=tuple(Pump(x,.7,True) for x in (.2,.5,.75)))
     f.update(occupied, 8, 5)
@@ -229,7 +230,7 @@ def test_hud_and_minimap_pixels(config):
     assert hud.health == .5 and hud.fuel == .25
     without_speed = HUDPerception(cfg).read(image, [], vehicle_hud=False)
     assert (without_speed.health, without_speed.fuel) == (.5, .25)
-    assert hud.nav.gps_angle > 0 and hud.nav.curvature > 0
+    assert abs(hud.nav.gps_angle) < .03 and hud.nav.curvature > 0
     assert hud.nav.near_checkpoint and not hud.nav.arrived_at_checkpoint
     blank = HUDPerception(cfg).read(image*0, [], vehicle_hud=False)
     assert blank.health is blank.fuel is blank.nav.gps_angle is None
@@ -260,7 +261,7 @@ def test_white_route_starts_beyond_arrow_and_ignores_radar_icons(config):
     cv2.line(frame, (100, 84), (100, 60), (255,255,255), 3)
     cv2.line(frame, (100, 60), (145, 60), (255,255,255), 3)
     nav = radar.analyze(frame)
-    assert .1 < nav.gps_angle < .6 and nav.curvature > .1
+    assert abs(nav.gps_angle) < .03 and nav.curvature > .1
     frame[:40] = 0
     assert radar.analyze(frame) == nav
 
@@ -276,7 +277,7 @@ def test_detached_route_crossing_ring_is_distinct_from_icons_and_marker(config):
     assert marker.gps_angle < 0 and not marker.has_route_line
     cv2.line(frame, (130, 100), (160, 70), (255,255,255), 2)
     line = radar.analyze(frame)
-    assert line.has_route_line and line.gps_angle > 0
+    assert line.has_route_line and line.gps_angle is None
 
 
 @pytest.mark.parametrize("leg", [State.DRIVE_TO_PICKUP, State.DRIVE_TO_DROPOFF])
@@ -689,7 +690,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     assert all(json.loads(row).get("reason") != "frame_timeout" for row in log.read_text().splitlines())
     last = driver.submit.call_args.args[0]
     assert last.taxi_state == "DRIVE_TO_PICKUP" and last.target > 0 and last.backend == "SendInput"
-    assert last.reason == "join_road" and 0 < last.steering <= .35 and last.lane == 0 and last.target <= 16
+    assert last.reason == "join_road" and last.steering == last.lane == 0 and last.target <= 16
 
 
 def test_repair_during_station_queue(config):
@@ -845,7 +846,88 @@ def test_route_only_exit_and_obstacle_override(config):
     planner = TaxiPlanner(config)
     assert planner.decide(scene, IDLE, Intent("join_road"), 0, 0).target == 0
     clear = planner.decide(scene, ROAD, Intent("join_road"), 0, .1)
-    assert 14 <= clear.target <= 18 and 0 < clear.steer <= .35
+    assert clear.target == clear.steer == 0
+    road[:, 50:150] = 1
+    assert planner.decide(scene, ROAD, Intent("join_road"), 0, .15).target > 0
     scene.objects.append(Detection("car", .9, (75, 38, 40, 32), 3))
     blocked = planner.decide(scene, ROAD, Intent("join_road"), 0, .2)
     assert blocked.target == 0 and blocked.reason == "close_obstacle"
+
+@pytest.mark.parametrize("fuel", [.16, .19])
+def test_disabled_refuel_takes_delivery_at_normal_reserve(config, fuel):
+    assert config["refuel"]["enabled"] is False
+    f = TaxiFSM(config)
+    idle, route = replace(IDLE, fuel=fuel), replace(ROAD, fuel=fuel)
+    actions = [f.update(idle, 0, t).action for t in (0., .1, .2, .7, 1.2)]
+    assert actions == [None, None, "/cmenu", "select_delivery", "menu_enter"]
+    assert f.state == State.TAKE_ORDER
+    intent = f.update(route, 0, 1.3)
+    assert f.state == State.DRIVE_TO_PICKUP
+    road = np.ones((100, 200), np.uint8)
+    scene = Scene(road, road*0, None, [], "CPU", 1)
+    assert TaxiPlanner(config).decide(scene, route, intent, 0, 1.3).target > 0
+
+
+def test_enabled_refuel_follows_unchanged_gps_line(config):
+    config["refuel"]["enabled"] = True
+    f, planner = TaxiFSM(config), TaxiPlanner(config)
+    hud = replace(ROAD, fuel=.11, nav=Navigation(-.21, has_route_line=True))
+    road = np.ones((100, 200), np.uint8)
+    scene = Scene(road, road*0, Lane((100, 44), 0, 0), [], "CPU", 1)
+    actions = [f.update(hud, 0, t).action for t in (0., .1, .2, .3, 1.4, 1.9)]
+    assert actions == [None, None, None, "/gps", "nearest_places", "menu_enter"]
+    for t, on_road in [(2., False), (2.1, True), (11., True), (20., True)]:
+        intent = f.update(hud, 0, t, on_road=on_road)
+        assert f.state == State.REFUEL and f.phase == "navigate" and intent.action is None
+        assert planner.decide(scene, hud, intent, 0, t).target > 0
+
+
+def test_disabled_refuel_critical_start_pauses_without_menu(config):
+    f = TaxiFSM(config)
+    for i in range(5):
+        intent = f.update(replace(IDLE, fuel=.04), 0, i*.1)
+        assert intent.action is None
+    assert f.state == State.PAUSED and f.pause_reason == "fuel_critical"
+
+@pytest.mark.parametrize("mode", ["drive", "join_road"])
+@pytest.mark.parametrize("offset,gps", [(-.28, .90), (.08, .35)])
+def test_asphalt_sets_direction_on_straight(config, mode, offset, gps):
+    road = np.zeros((100, 200), np.uint8)
+    road[:, 35:165] = 1
+    scene = Scene(road, road*0, Lane((100, 42), offset, 0), [], "CPU", 1)
+    hud = replace(ROAD, nav=Navigation(gps, has_route_line=True))
+    motion = TaxiPlanner(config).decide(scene, hud, Intent(mode), 10, 0)
+    assert motion.target > 0
+    assert motion.steer == pytest.approx(config["driving"]["offset_weight"]*offset)
+    if offset < 0:
+        assert motion.steer < 0
+    else:
+        assert abs(motion.steer) < .08
+
+
+def test_navigation_retained_at_edge_with_valid_lane(config):
+    mission = calibrated(config)
+    mission.enter(State.DRIVE_TO_PICKUP, 0, "JOIN_ROAD")
+    for t in (1., 1.5, 2.):
+        mission.update(ROAD, 12, t, on_road=True, lane_offset=.05)
+    assert mission.phase == "open"
+    assert mission.update(IDLE, 12, 2.1, on_road=False, lane_offset=.41).motion == "drive"
+    assert mission.phase == "open"
+
+
+def test_stall_reverses_towards_asphalt_and_cancels_on_rear_obstacle(config):
+    planner = TaxiPlanner(config)
+    road = np.ones((100, 200), np.uint8)
+    scene = Scene(road, road*0, Lane((72, 42), -.28, 0), [], "CPU", 1, visual_motion=0.)
+    hud = replace(ROAD, nav=Navigation(.9, has_route_line=True))
+    def tick(t):
+        return planner.decide(scene, hud, Intent("join_road"), 0, t, throttle_applied=True)
+    for t in (0., .1, .2):
+        tick(t)
+    reverse = tick(1.4)
+    assert reverse.reason == "stuck_reverse" and reverse.steer < 0 and reverse.rear_confirmed
+    sample = Sample(1.4, 0, 1.4, 0, reverse.steer, -.28, reverse.reason,
+                    reverse_until=reverse.reverse_until, rear_confirmed=reverse.rear_confirmed)
+    assert drive_decision(sample, 1.4, 0)[0] == {"a", "reverse"}
+    scene.objects.append(Detection("car", .9, (65, 85, 10, 10), 8))
+    assert tick(1.5).reason == "recovery_stop"

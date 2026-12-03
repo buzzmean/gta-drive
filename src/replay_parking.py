@@ -68,7 +68,7 @@ def replay(path, times=None, *, config=None):
                                     speed_estimated=speeds.last_valid != t,
                                     throttle_applied=applied_throttle)
             sample = Sample(t, speed, speeds.last_valid, motion.target, motion.steer, None, motion.reason,
-                            taxi_state=mission.state.value, reverse_until=motion.reverse_until)
+                            taxi_state=mission.state.value, rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until)
             keys, reason = drive_decision(sample, t, epoch)
             applied_throttle = "w" in keys
             yield dict(hp=hud.health, fuel=hud.fuel, ready_frames=mission.ready_frames, lane=scene.lane.lane_offset if scene.lane else None, control_ready=mission.control_ready, eligible_join_target=eligible.target, frame_id=frame_id, media_s=t, monotonic_s=captured, frame_age_ms=(monotonic()-captured)*1000,

@@ -118,7 +118,7 @@ def drive_decision(sample, now, epoch, analog=False):
     fresh = sample.last_valid == sample.captured and now <= sample.captured + BRAKE_READING_TTL
     if sample.reason in ("stuck_reverse", "uturn_reverse"):
         recent = speed is not None if sample.reason == "stuck_reverse" else fresh
-        if sample.rear_confirmed and recent and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
+        if sample.rear_confirmed and sample.steering != 0 and recent and speed is not None and speed < sample.reverse_limit and now < sample.reverse_until:
             return {"reverse", "d" if sample.steering > 0 else "a"}, sample.reason
         return RELEASED, "recovery_stop"
     held_turn = sample.reason in ("uturn_forward", "exit_forward")

@@ -486,3 +486,27 @@ def test_stationary_start_0335_background_changes_do_not_block_order():
     assert rows[2]["state"] == "TAKE_ORDER"
     assert all(row["speed"] == 0 and row["camera_attempt"] == 0 for row in rows)
     assert rows[-1]["target"] == 0 and not rows[-1]["has_route_line"]
+
+
+def test_0351_wall_approach_steers_back_to_asphalt():
+    import cv2
+    from src.ai_perception import Perception
+    from src.hud_perception import HUDPerception
+    path = Path.home() / "Videos/NVIDIA/Desktop/Desktop 2026.12.03 - 03.52.01.29.DVR.mp4"
+    if not path.is_file():
+        pytest.skip("Optional wall-approach DVR unavailable")
+    cfg = load_config()
+    ai = Perception(Path(__file__).resolve().parents[1] / "models", cpu=True)
+    planner, sensors = TaxiPlanner(cfg), HUDPerception(cfg)
+    capture = cv2.VideoCapture(str(path))
+    try:
+        for t in (20, 22, 24, 26):
+            capture.set(cv2.CAP_PROP_POS_MSEC, 1000*t)
+            ok, frame = capture.read()
+            assert ok
+            scene = ai.analyze(frame)
+            hud = sensors.read(frame, scene.objects, vehicle_hud=True)
+            motion = planner.decide(scene, hud, Intent("join_road"), 2, t)
+            assert scene.lane.lane_offset < 0 and motion.steer < 0 and motion.target > 0
+    finally:
+        capture.release()

@@ -23,7 +23,7 @@ def test_low_fuel_finishes_delivery_then_latches_pause():
     mission.order_id = 4
     mission.control_ready = True
     mission.enter(State.DRIVE_TO_DROPOFF, 0)
-    assert mission.update(replace(ROAD, fuel=.23), 25, .1).motion == "drive"
+    assert mission.update(replace(ROAD, fuel=.11), 25, .1).motion == "drive"
     mission.enter(State.DRIVE_TO_DROPOFF, 1, "deliver")
     assert mission.update(ROAD, 0, 1.2, event=OrderEvent(4, "delivered", 1.2)).action is None
     assert mission.state == State.COMPLETE
@@ -32,7 +32,7 @@ def test_low_fuel_finishes_delivery_then_latches_pause():
     assert mission.update(ROAD, 0, 999).action is None
 
 
-@pytest.mark.parametrize("fuel,hp,reason", [(.10, .9, "fuel_critical"), (.8, .29, "low_hp"),
+@pytest.mark.parametrize("fuel,hp,reason", [(.05, .9, "fuel_critical"), (.8, .29, "low_hp"),
                                           (.8, .60, "damage_stop")])
 def test_vital_stop_requires_five_frames_and_latches(fuel, hp, reason):
     mission = TaxiFSM(load_config())

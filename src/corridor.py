@@ -197,7 +197,7 @@ def _evaluate(scene, direction, shoulder_path):
         return Candidate(direction, Corridor.UNKNOWN, "boundaries_unseen")
     return Candidate(direction, Corridor.CONFIRMED, "continuous_width_and_margin")
 
-def forward_candidate(scene, direction, route_exit=False):
+def forward_candidate(scene, direction):
     """Sample visible pavement above the configured body mask."""
     road = scene.drivable_area
     h, w = road.shape
@@ -212,6 +212,10 @@ def forward_candidate(scene, direction, route_exit=False):
     visible = road[int((roof-.12)*h):int(roof*h), int(left*w):int(right*w)]
     if visible.size and visible.mean() >= .30:
         return Candidate(direction, Corridor.CONFIRMED, "visible_asphalt")
-    if route_exit and direction == 0:
-        return Candidate(direction, Corridor.CONFIRMED, "gps_exit")
+    if direction and scene.lane and direction*scene.lane.lane_offset > 0:
+        edge = scene.ego_mask[0 if direction < 0 else 2]
+        lo, hi = sorted((edge, edge + direction*.08))
+        shoulder = road[int(roof*h):int((roof+.21)*h), int(lo*w):int(hi*w)]
+        if shoulder.size and (shoulder.mean(axis=1) >= .5).mean() >= .45:
+            return Candidate(direction, Corridor.CONFIRMED, "lane_side_asphalt")
     return Candidate(direction, Corridor.UNKNOWN, "pavement_unseen")

@@ -130,13 +130,13 @@ class MinimapNavigator:
             widths, heights = stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]
             span = np.maximum(2*widths/w, 2*heights/h)
             touches_ring = np.isin(ids, ids[ring])
-            seeds = np.flatnonzero((radii <= c["route_seed_radius"]) & touches_ring & (span[ids] >= .18))
+            length = np.maximum(widths, heights)
+            thin = stats[:, cv2.CC_STAT_AREA] <= .35 * length.astype(float)**2
+            seeds = np.flatnonzero((radii <= c["route_seed_radius"]) & touches_ring & thin[ids] & (span[ids] >= .18))
             anchored = bool(seeds.size)
             if not seeds.size:
                 # From a courtyard the visible route may cross the ring without
                 # reaching the arrow. Require a long, thin stroke in that case.
-                length = np.maximum(widths, heights)
-                thin = stats[:, cv2.CC_STAT_AREA] <= .35 * length.astype(float)**2
                 seeds = np.flatnonzero(ring & (span[ids] >= .30) & thin[ids])
             if seeds.size:
                 has_line = True
@@ -152,7 +152,7 @@ class MinimapNavigator:
                     return atan2(float(np.sin(band).mean()), float(np.cos(band).mean()))
                 a, b = bearing(c["near_lookahead"]), bearing(c["far_lookahead"])
                 curve = abs((b-a+pi) % (2*pi)-pi) / (pi/2)
-                angle = b
+                angle = a if radii.min() <= c["near_lookahead"]+.06 else None
         tiles = cv2.resize(route | marker_mask, (16,16), interpolation=cv2.INTER_AREA)
         bits = int.from_bytes(np.packbits(tiles >= c["route_tile_intensity"]).tobytes(), "big")
         steering = None if angle is None else float(np.clip(angle/(pi/2), -1, 1))

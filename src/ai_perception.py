@@ -229,6 +229,7 @@ class Scene:
     ego_tracked: bool = False
     camera_mode: str = "third_person"
     ego_mask: tuple = DEFAULT_EGO_MASK
+    rear_grass: tuple[bool, bool] = (False, False)
 
     @property
     def camera_misaligned(self):
@@ -277,10 +278,21 @@ class Perception:
         w, h = size
         left, top, right, bottom = self.ego_mask
         body = int(left*w), int(top*h), int(right*w), int(bottom*h)
+        # Third-person view exposes a short patch immediately behind each rear wheel.
+        # Grass can be traversed during a short retreat from a wall.
+        ground = []
+        for lo, hi in ((.34, .54), (.46, .66)):
+            patch = frame[int(bottom*h):int(min(.98, bottom+.12)*h), int(lo*w):int(hi*w)]
+            if not patch.size:
+                ground.append(False)
+                continue
+            hsv = cv2.cvtColor(cv2.resize(patch, (32, 16)), cv2.COLOR_BGR2HSV)
+            grass = cv2.inRange(hsv, (25, 45, 28), (85, 255, 220))
+            ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         return Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
                      motion, third_person_issue(road, ego_box, self.ego_mask, frame,
                                                self.require_taillights) if self.auto_align else None, ego_box,
-                     ego_mask=self.ego_mask)
+                     ego_mask=self.ego_mask, rear_grass=tuple(ground))
 
 
 def overlay(frame, scene, status=""):

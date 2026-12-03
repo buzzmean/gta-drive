@@ -303,7 +303,7 @@ def main(argv=None):
                                       health=instruments.health, fuel=instruments.fuel,
                                       gps_angle=instruments.nav.gps_angle,
                                       backend="vgamepad" if control.gamepad else "SendInput",
-                                      reverse_until=motion.reverse_until, reverse_limit=cfg["driving"]["reverse_limit"],
+                                      rear_confirmed=motion.rear_confirmed, reverse_until=motion.reverse_until, reverse_limit=cfg["driving"]["reverse_limit"],
                                       frame_id=frame_id, model_time=model_time)
                 trace.emit(sample, "desired", speed=speed, speed_source="rapidocr" if reading is not None else
                            ("held" if speed is not None else "unknown"), estimated=reading is None,

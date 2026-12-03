@@ -1,6 +1,7 @@
 {
+  "refuel": {"enabled": false},
   "supervision": {
-    "fuel_low_after_order": 0.25, "fuel_critical": 0.10, "hp_critical": 0.30,
+    "fuel_low_after_order": 0.12, "fuel_critical": 0.05, "hp_critical": 0.30,
     "vital_frames": 5, "damage_drop": 0.25, "damage_window_s": 2.0,
     "no_progress_s": 120, "critical_failures": 5,
     "game_executables": ["gta_sa.exe", "amazing.exe", "amazing_game.exe"]
@@ -44,7 +45,7 @@
     "pump_speed": 9,
     "stop_distance_m": 6,
     "lookahead_m": 35,
-    "gps_weight": 0.65,
+    "gps_weight": 0.18,
     "offset_weight": 0.55,
     "heading_weight": 0.4,
     "pass_offset": 0.38,
@@ -72,7 +73,7 @@
     "arrival_radius": 0.15,
     "arrival_min_area": 0.0015,
     "route_seed_radius": 0.18,
-    "near_lookahead": 0.20,
+    "near_lookahead": 0.16,
     "far_lookahead": 0.50,
     "marker_min_area": 0.0006,
     "pump_roi": [0.05, 0.34, 0.95, 0.96],

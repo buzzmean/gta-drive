@@ -69,6 +69,7 @@ class TaxiFSM:
         self.vital_counts = {}
         self.damage_baseline = None
         self.delivery_clear_frames = 0
+        self.refuel_enabled = config["refuel"]["enabled"]
         self.fuel_due = False
         self.pause_reason = None
         self.camera = config["camera"]
@@ -122,7 +123,9 @@ class TaxiFSM:
             elif self.state == State.REFUEL or (self.state == State.CALIBRATE and
                     (not self.resume_stage or self.resume_stage[0] in (State.TAKE_ORDER, State.COMPLETE))):
                 self.fuel_due = False
-        initial_refuel = self.state == State.TAKE_ORDER and self.order_id == 0
+        if self.vital_counts.get("fuel_critical", 0):
+            return None  # Allow the five-frame critical check to determine the pause reason.
+        initial_refuel = self.refuel_enabled and self.state == State.TAKE_ORDER and self.order_id == 0
         if self.fuel_due and self.state in (State.TAKE_ORDER, State.COMPLETE) and not initial_refuel:
             return "fuel_low_after_order"
         return None
@@ -227,15 +230,19 @@ class TaxiFSM:
 
     def remember_route(self, nav):
         self.old_route = nav
-        self.route_was_clear = nav.gps_angle is None
+        self.route_was_clear = nav.gps_angle is None and not nav.has_route_line
 
     def new_route_visible(self, nav):
-        if nav.gps_angle is None:
+        if nav.gps_angle is None and not nav.has_route_line:
             self.route_was_clear = True
             return False
-        return (self.route_was_clear or self.old_route is None or self.old_route.gps_angle is None
-                or abs(nav.gps_angle-self.old_route.gps_angle) > self.h["route_change"]
-                or (nav.route_bits ^ self.old_route.route_bits).bit_count() >= self.h["route_changed_tiles"])
+        previous = self.old_route
+        return (self.route_was_clear or previous is None
+                or (nav.has_route_line and not previous.has_route_line)
+                or (nav.gps_angle is not None and (previous.gps_angle is None
+                    or abs(nav.gps_angle-previous.gps_angle) > self.h["route_change"]))
+                or (nav.route_bits ^ previous.route_bits).bit_count() >= self.h["route_changed_tiles"])
+
 
     def enter(self, state, now, phase="open"):
         self.state = state
@@ -265,7 +272,8 @@ class TaxiFSM:
             self.arrival_armed = True
 
     def drive_intent(self, nav, on_road, now, speed):
-        if not (nav.has_route_line and on_road):
+        established = self.phase == "open" and self.road_frames >= 3
+        if not (on_road and (nav.has_route_line or established)):
             self.road_frames = 0
             if self.phase != "JOIN_ROAD":
                 self.phase_to("JOIN_ROAD", now)
@@ -301,7 +309,9 @@ class TaxiFSM:
         issue = self.vital_issue(hud, now if vital_time is None else vital_time, speed) if fresh else None
         if issue:
             return self.pause(issue)
-        if (fresh and self.fuel_due and self.control_ready and self.state == State.TAKE_ORDER
+        if self.vital_counts.get("fuel_critical", 0):
+            return Intent()
+        if (self.refuel_enabled and fresh and self.fuel_due and self.control_ready and self.state == State.TAKE_ORDER
                 and self.phase == "open" and input_ready and speed == 0 and not camera_issue):
             self.job = State.TAKE_ORDER
             self.enter(State.REFUEL, now)
@@ -309,12 +319,14 @@ class TaxiFSM:
             self.resume_stage = None
             self.state = State.CALIBRATE
             self.invalidate()
+        if self.phase == "open" and self.on_delivery_leg and self.road_frames >= 3 and lane_offset is not None:
+            on_road = True
         ordering = self.state == State.TAKE_ORDER
         bad_hud = not self.stationary_hud(hud, speed)
         servicing = (ordering and self.phase == 'open' and self.control_ready and input_ready and speed == 0
                      and hud.health is not None and hud.fuel is not None and
                      ((hud.health < self.d['repair_threshold'] and now >= self.repair_after) or
-                      (hud.fuel < self.d['fuel_threshold'] and now >= self.fuel_after)))
+                      (self.refuel_enabled and hud.fuel < self.d['fuel_threshold'] and now >= self.fuel_after)))
         if not fresh or (self.control_ready and camera_issue) or (ordering and not servicing and
                 (not self.control_ready or bad_hud or not input_ready)):
             self.invalidate()
@@ -349,7 +361,7 @@ class TaxiFSM:
                 camera_intent = self.camera_guard(camera_issue, now, lane_offset)
                 if camera_intent:
                     return camera_intent
-            return self.refuel(hud, stopped, now)
+            return self.refuel(hud, stopped, now, on_road)
         if self.state == State.TAKE_ORDER:
             appeared = nav.has_route_line and not self.order_line_seen
             if not hud.dialog_open:
@@ -418,7 +430,7 @@ class TaxiFSM:
                 return self.phase_to("verify", now, "engine")
             return Intent()
         if self.on_delivery_leg:
-            if nav.arrived_at_checkpoint or (self.was_near and not visible):
+            if nav.arrived_at_checkpoint or (self.was_near and not visible and not nav.has_route_line):
                 self.delivery_clear_frames = 0
                 return self.phase_to("deliver", now)
             self.was_near = nav.near_checkpoint
@@ -430,7 +442,7 @@ class TaxiFSM:
             return Intent()
         return self.drive_intent(nav, on_road, now, speed)
 
-    def refuel(self, hud, stopped, now):
+    def refuel(self, hud, stopped, now, on_road):
         p, age = self.phase, now-self.since
         delay = self.t["menu_delay"]
         if p == "open" and stopped:
@@ -441,17 +453,23 @@ class TaxiFSM:
         if p == "station" and age >= self.t["menu_step_delay"]:
             return self.phase_to("confirm_gps", now, "menu_enter")
         if p == "confirm_gps":
-            if self.new_route_visible(hud.nav) and age >= delay:
+            if hud.nav.has_route_line or (age >= delay and self.new_route_visible(hud.nav)):
                 self.phase_to("navigate", now)
-                return Intent("drive")
+                return Intent("drive" if on_road else "join_road")
             if age >= self.t["order_retry"]:
                 return self.phase_to("open", now)
-        if p == "navigate" and age >= delay:
+        if p == "navigate":
             if hud.nav.near_checkpoint and (hud.pumps or hud.nav.arrived_at_checkpoint):
                 return self.phase_to("queue", now)
-            if hud.nav.gps_angle is None and age >= self.t["order_retry"]:
-                return self.phase_to("open", now)
-            return Intent("drive")
+            if not hud.nav.has_route_line and hud.nav.gps_angle is None:
+                if self.missing_since is None:
+                    self.missing_since = now
+                if now-self.missing_since >= self.t["order_retry"]:
+                    self.missing_since = None
+                    return self.phase_to("open", now)
+                return Intent()
+            self.missing_since = None
+            return Intent("drive" if on_road else "join_road")
         if p == "queue":
             free = [pump for pump in hud.pumps if not pump.occupied]
             if not free:

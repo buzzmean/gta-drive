@@ -31,8 +31,11 @@ def load_config(path=DEFAULT_CONFIG):
     for x, y in [*config["ui_clicks"].values(), config["hud"]["map_center"]]:
         if not (0 <= x <= 1 and 0 <= y <= 1):
             raise ValueError("Invalid normalized point")
+    refuel = config.setdefault("refuel", {})
+    if not isinstance(refuel, dict) or type(refuel.setdefault("enabled", False)) is not bool:
+        raise ValueError("refuel.enabled must be a boolean")
     safety = config.setdefault("supervision", {})
-    for key, default in (("fuel_low_after_order", .25), ("fuel_critical", .10), ("hp_critical", .30),
+    for key, default in (("fuel_low_after_order", .12), ("fuel_critical", .05), ("hp_critical", .30),
                          ("damage_drop", .25), ("damage_window_s", 2.), ("no_progress_s", 120.),
                          ("critical_failures", 5), ("game_executables", ["gta_sa.exe", "amazing.exe", "amazing_game.exe"])):
         safety.setdefault(key, default)

@@ -65,6 +65,7 @@ class Motion:
     clear_corridor: bool = False
     reverse_until: float = 0.
     action: str | None = None
+    rear_confirmed: bool = False
 
 
 class TaxiPlanner:
@@ -79,6 +80,9 @@ class TaxiPlanner:
         self.failed = set()
         self.stall_since = self.progress_since = None
         self.pulses = 0
+        self.reverse_until = 0.
+        self.reverse_steer = 0.
+        self.reversed_since_progress = False
         self.progress_unobserved = False
         self.diagnostics = {}
 
@@ -87,12 +91,10 @@ class TaxiPlanner:
         offset = lane.lane_offset
         correction = self.d["offset_weight"]*offset
         heading = self.d["heading_weight"]*lane.lane_heading
-        if abs(offset) > .25 and offset*gps < 0:
+        if abs(offset) > .15 or offset*gps < 0 or (not branch and offset*heading < 0):
             return correction + (heading if heading*offset > 0 else 0.)
 
-        weight = self.d["gps_weight"] if branch else min(.18, self.d["gps_weight"])
-        if not branch and abs(gps) >= .85:
-            weight = 0.
+        weight = self.d["gps_weight"] if branch and offset*gps >= 0 else 0.
         return correction + heading + weight*gps
 
     @staticmethod
@@ -101,9 +103,11 @@ class TaxiPlanner:
         h, w = road.shape
         far, near = visible_road_rows(scene) if scene.camera_mode == "third_person" else (int(.50*h), int(.72*h))
         front = road[max(0, far):max(0, near), int(.38*w):int(.62*w)]
-        return (scene.lane is not None and abs(scene.lane.lane_offset) <= .55
-                and np.count_nonzero(road) >= .12 * road.size
-                and front.size > 0 and np.count_nonzero(front) >= .30*front.size)
+        if scene.lane is None:
+            return False
+        return bool((front.size and front.mean() >= .30)
+                    or forward_candidate(scene, int(np.sign(scene.lane.lane_offset))).state == Corridor.CONFIRMED)
+
 
     @staticmethod
     def branch_ahead(road, gps):
@@ -112,18 +116,47 @@ class TaxiPlanner:
         side = slice(0, w//2) if gps < 0 else slice(w//2, w)
         ahead = road[int(.38*h):int(.54*h), side]
         near = road[int(.56*h):int(.72*h), side]
-        return (ahead.size and near.size and np.count_nonzero(road) >= .30*road.size
-                and np.count_nonzero(ahead)/ahead.size >= max(.65, np.count_nonzero(near)/near.size + .20))
+        if (not ahead.size or not near.size or np.count_nonzero(road) < .30*road.size
+                or ahead.mean() < max(.65, near.mean()+.20)):
+            return False
+        # Both endpoints must belong to one asphalt patch across the junction.
+        _, labels = cv2.connectedComponents((ahead != 0).astype(np.uint8))
+        inner = labels[:, :max(1, w//20)] if gps > 0 else labels[:, -max(1, w//20):]
+        side_x = int((.38 if gps > 0 else .62)*labels.shape[1])
+        outer = labels[:, side_x:side_x+max(1, w//30)]
+        common = np.intersect1d(inner, outer)
+        return bool(np.any(common > 0))
+
+
+    def recovery_reverse(self, scene, speed, steer, until):
+        if speed >= self.d["reverse_limit"] or scene.camera_mode != "third_person":
+            return None
+        # Only the small patch immediately behind the visible body is observable.
+        road = scene.drivable_area
+        h, w = road.shape
+        top = scene.ego_mask[3]
+        left, right = (.34, .54) if steer < 0 else (.46, .66)
+        patch = road[int(h*top):int(h*min(.98, top+.12)), int(w*left):int(w*right)]
+        visible_ground = scene.rear_grass[0 if steer < 0 else 1]
+        if not visible_ground and (not patch.size or not np.all(patch.mean(axis=1) >= .8)):
+            return None
+        for obj in scene.objects:
+            x, y, width, height = obj.box
+            if x < w*right and x+width > w*left and y+height >= h*top:
+                return None
+        self.diagnostics.update(reason="stuck_reverse", selected=int(np.sign(steer)))
+        return Motion(steer=steer, reason="stuck_reverse", reverse_until=until, rear_confirmed=True)
+
 
     def decide(self, scene, hud, intent, speed, now, red=False, *, recovery_enabled=True,
                speed_estimated=False, throttle_applied=False):
-        route_exit = intent.motion == "join_road" and hud.nav.has_route_line and hud.nav.gps_angle is not None
-        candidates = [(evaluate(scene, d) if self.auto_align else forward_candidate(scene, d, route_exit))
+        candidates = [(evaluate(scene, d) if self.auto_align else forward_candidate(scene, d))
                       for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
                                 failed=sorted(self.failed), reason="pending")
         def stop(reason, state=Corridor.UNKNOWN):
+            self.reverse_until = 0.
             self.choice = self.pending = None
             self.confirmations = self.pulses = 0
             self.stall_since = self.progress_since = None
@@ -168,8 +201,18 @@ class TaxiPlanner:
                 self.progress_since = now
             elif now-self.progress_since >= 2.:
                 self.failed.clear()
+                self.reversed_since_progress = False
         else:
             self.progress_since = None
+        following = intent.motion in ("drive", "join_road")
+        lane = scene.lane
+        offset = lane.lane_offset if lane else 0.
+        can_reverse = recovery_enabled and following and not speed_estimated
+        if now < self.reverse_until:
+            reverse = self.recovery_reverse(scene, speed, self.reverse_steer, self.reverse_until) if can_reverse else None
+            return reverse or stop("recovery_stop")
+        if self.reverse_until:
+            return stop("recovery_stop")
         if self.progress_unobserved:
             return stop("progress_unobserved")
         if self.choice is not None and self.choice in available and recovery_enabled:
@@ -184,10 +227,20 @@ class TaxiPlanner:
                         return stop("progress_unobserved")
                     self.failed.add(self.choice)
                     self.diagnostics["failed"] = sorted(self.failed)
+                    if can_reverse and abs(offset) > .15 and int(np.sign(offset)) in available and not self.reversed_since_progress:
+                        steer = float(np.sign(offset))*.75
+                        until = now+self.d["reverse_seconds"]
+                        reverse = self.recovery_reverse(scene, speed, steer, until)
+                        if reverse:
+                            self.reversed_since_progress = True
+                            self.reverse_until, self.reverse_steer = until, steer
+                            return reverse
                     return stop("no_progress")
             elif not speed_estimated:
                 self.stall_since = None
                 self.pulses = 0
+        if following and lane and abs(offset) > .15:
+            available.discard(-int(np.sign(offset)))
         confirmed_failed = bool(available & self.failed)
         available -= self.failed
         if len(self.failed) >= 2 or not available:
@@ -197,15 +250,16 @@ class TaxiPlanner:
 
         # Keep a confirmed choice while it remains feasible. GPS only ranks
         # admissible alternatives; a checkpoint bearing never opens a corridor.
-        fork = (scene.lane is not None and abs(scene.lane.lane_offset) <= .25 and nav.has_route_line
+        fork = (scene.lane is not None and abs(scene.lane.lane_offset) <= .15 and scene.lane.lane_offset*desired >= 0 and nav.has_route_line
                 and abs(desired) >= .35 and self.branch_ahead(scene.drivable_area, desired))
         route_side = int(np.sign(desired))
         if fork and route_side in available and (self.choice == 0 or self.choice not in available):
             available.intersection_update({route_side})
-        if not self.auto_align and 0 in available and not fork and intent.motion == "drive":
+        if not self.auto_align and 0 in available and not fork and following:
             self.choice = 0
         if self.choice not in available:
-            preferred = 0 if 0 in available else min(available, key=lambda d: (abs(d-desired), d))
+            aim = offset if following and not fork else desired
+            preferred = 0 if 0 in available else min(available, key=lambda d: (abs(d-aim), d))
             if self.pending != preferred:
                 self.pending = preferred
                 self.confirmations = 0
@@ -230,15 +284,25 @@ class TaxiPlanner:
             reason = "pass" if direction else "navigate"
             if not direction:
                 gps = nav.gps_angle if nav.has_route_line and nav.gps_angle is not None else 0.
-                branch = self.branch_ahead(scene.drivable_area, gps)
+                branch = fork and route_side in available
                 steer = self.road_steering(scene, gps, branch)
                 # The confirmed central tube constrains lateral deflection.
                 steer = float(np.clip(steer, -.25, .25))
                 severity = abs(scene.lane.lane_offset) if abs(scene.lane.lane_offset) > .35 else 0.
                 target = min(60., self.d["max_speed"])*(1-self.d["turn_slowdown"]*max(severity, .5 if branch else 0))
-        if not self.auto_align and direction == 0 and intent.motion in ("join_road", "drive") and (intent.motion == "join_road" or scene.lane is None):
-            steer = float(np.clip(.4*desired, -.35, .35)) if nav.has_route_line else (
-                float(np.clip(scene.lane.lane_offset, -.35, .35)) if scene.lane else 0.)
+        if direction == 0 and following and (intent.motion == "join_road" or lane is None):
+            if lane:
+                steer = float(np.clip(self.road_steering(scene, desired, False), -.35, .35))
+            else:
+                h, w = scene.drivable_area.shape
+                roof = scene.ego_mask[1]
+                _, xs = np.nonzero(scene.drivable_area[int((roof-.12)*h):int(roof*h)])
+                steer = float(np.clip(2*xs.mean()/w-1, -.35, .35)) if xs.size else 0.
+        if following and fork and direction == route_side:
+            steer = float(np.clip(.38*direction*self.d["offset_weight"] + self.road_steering(scene, desired, True), -.55, .55))
+        if (following and direction and lane and direction*offset > 0 and not fork
+                and candidates[0].state != Corridor.BLOCKED):
+            steer = float(np.clip(self.road_steering(scene, 0., False), -.55, .55))
         if not nav.has_route_line:
             target = min(target, self.d["yard_speed"])
         if nav.near_checkpoint:

@@ -499,9 +499,11 @@ def test_old_oblique_rear_dvr_no_longer_passes_axial_preflight():
     assert rows[-1]["eligible_join_target"] == 0
     # This segment contains a rear camera view, not the order-taking menus.
     # A recorded GPS line cannot stand in for the missing Start interaction.
-    assert rows[-1]["state"] == "PAUSED"
-    assert rows[-1]["reason"] == "camera_axis_unconfirmed"
-    assert all(r["action"] is None for r in rows)
+    # Adaptive exposure now measures the off-centre body instead of calling
+    # it unknown. Only a signed trim is permitted; never order-taking or gas.
+    assert rows[-1]["state"] == "CALIBRATE"
+    assert all(r["action"] in (None,"camera_axis_left") for r in rows)
+    assert any(r["action"] == "camera_axis_left" for r in rows)
     assert not any(r["action"] in ("select_delivery", "menu_enter") for r in rows)
 
 

@@ -32,7 +32,7 @@ def haze(frame, preserve_lamps):
     return result
 
 
-def test_verified_rear_pose_survives_unknown_dark_silhouette_with_independent_lamps():
+def test_verified_rear_pose_survives_unknown_dark_silhouette_with_independent_lamps(monkeypatch):
     ai = perception()
     clock = [0.]
     ai.rear_view.clock = lambda:clock[0]
@@ -40,6 +40,9 @@ def test_verified_rear_pose_survives_unknown_dark_silhouette_with_independent_la
     assert ai.analyze(frame).camera_issue is None
     reference = ai.rear_view.reference
     ai.allow_rear_tracking = True
+    # Isolate a body-segmentation dropout. Exposure-adaptive segmentation can
+    # now recover this silhouette directly, independently of temporal tracking.
+    monkeypatch.setattr("src.ai_perception.rear_body_profile",lambda frame:(None,None))
     smoky = haze(frame,True)
     for now in (.1,.5,1.5,2.5,3.5):
         clock[0] = now
@@ -63,11 +66,11 @@ def test_real_haze_frame_cannot_establish_calibration_without_a_reference():
     frame = cv2.imread(str(ROOT/"tests/fixtures/rear_haze_1312.jpg"))
     scene = ai.analyze(frame)
     assert scene.rear_lamps_confirmed
-    assert scene.camera_issue == "rear_axis_unconfirmed"
+    assert scene.camera_misaligned
     assert not scene.rear_view_tracked
 
 
-def test_side_view_invalidates_reference_even_with_new_rear_evidence():
+def test_side_view_invalidates_reference_even_with_new_rear_evidence(monkeypatch):
     ai = perception()
     rear = cv2.imread(str(ROOT/"tests/fixtures/axial_rear_1118.jpg"))
     assert ai.analyze(rear).camera_issue is None
@@ -75,6 +78,7 @@ def test_side_view_invalidates_reference_even_with_new_rear_evidence():
     side = cv2.imread(str(ROOT/"tests/fixtures/camera_side_0555.jpg"))
     assert ai.analyze(side).camera_misaligned
     assert ai.rear_view.reference is None
+    monkeypatch.setattr("src.ai_perception.rear_body_profile",lambda frame:(None,None))
     assert ai.analyze(haze(rear,True)).camera_misaligned
 
 

@@ -150,9 +150,14 @@ def rear_body_profile(frame):
     """
     image = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
     value = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 2]
+    # Exposure changes move the whole body beyond a fixed V threshold. Split
+    # its local histogram instead; retain only a shape stable across cuts.
+    split,_ = cv2.threshold(value[113:227,168:322],0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
+    adaptive = [round(split*gain) for gain in (.90,1.,1.10)]
+    thresholds = sorted({20,25,30,40,55,70,*[max(8,min(180,x)) for x in adaptive]})
     offsets = []
     boxes = []
-    for threshold in (20, 25, 30, 40, 55, 70):
+    for threshold in thresholds:
         dark = (value < threshold).astype(np.uint8)
         dark[:81] = dark[248:] = 0
         dark[:, :120] = dark[:, 360:] = 0
@@ -168,11 +173,19 @@ def rear_body_profile(frame):
         offsets.append((x+width/2-240)/480)
         boxes.append((int(x),int(y),int(x+width),int(y+height)))
     # One threshold can isolate a headrest/roof instead of the full body.
-    if len(offsets) < 2:
+    if len(boxes) < 2:
         return None, None
-    box = max(boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
+    def overlap(a,b):
+        intersection = max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
+        union = (a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-intersection
+        return intersection/max(1,union)
+    groups = [[i for i,b in enumerate(boxes) if overlap(anchor,b) >= .80] for anchor in boxes]
+    stable = max(groups,key=len)
+    if len(stable) < 2:
+        return None,None
+    box = tuple(np.median(np.asarray([boxes[i] for i in stable]),axis=0))
     h,w = frame.shape[:2]
-    return float(np.median(offsets)), tuple(round(v*scale) for v,scale in zip(box,(w/480,h/270,w/480,h/270)))
+    return float(np.median([offsets[i] for i in stable])), tuple(round(v*scale) for v,scale in zip(box,(w/480,h/270,w/480,h/270)))
 
 
 def rear_axis_error(frame):

@@ -125,7 +125,7 @@ def drive_decision(sample, now, epoch, analog=False):
     pulse_time = elapsed if not analog or held_turn else 0.
     keys = keys_for(speed, sample.target, sample.steering, pulse_time,
                     lane_offset=sample.steering if sample.taxi_state else sample.lane, fresh=fresh)
-    if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "attempts_exhausted",
+    if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "stuck_unrecoverable",
                           "camera_align", "camera_misaligned")
             and fresh and speed is not None and 0 < speed < MIN_BRAKE_SPEED):
         keys.add("space")
@@ -154,10 +154,12 @@ def drive_decision(sample, now, epoch, analog=False):
 
 class Control(AbstractContextManager):
     gamepad = None
+    window = progress = pause_reason = None
 
-    def __init__(self, report, *, prefer_gamepad=False):
+    def __init__(self, report, *, prefer_gamepad=False, window=None, progress=None):
         from .game_input import open_gamepad
         from pynput import keyboard
+        self.window, self.progress = window, progress
         self.keyboard = keyboard
         self.device = ScanKeyboard()
         self.gamepad = open_gamepad() if prefer_gamepad else None
@@ -260,6 +262,25 @@ class Control(AbstractContextManager):
             if "reverse" in self.held and not self.reverse_allowed(self.sample, now):
                 self.apply(RELEASED)
 
+    def _pause(self, reason, now):
+        self.active = False
+        self.epoch = now
+        self.pause_reason = self.output_reason = reason
+        self.apply(RELEASED)
+        if self.trace:
+            self.trace.emit(self.sample, "paused", reason=reason, state="PAUSED")
+        print(f"PAUSED reason={reason}", flush=True)
+
+    def pause(self, reason, epoch):
+        with self.lock:
+            if self.active and self.epoch == epoch and not self.emergency:
+                self._pause(reason, monotonic())
+
+    def observe_progress(self, epoch, now, order, stage, moving, bits):
+        with self.lock:
+            if self.active and self.epoch == epoch and self.progress:
+                self.progress.observe(now, order, stage, moving, bits)
+
     def press(self, key):
         if key == self.keyboard.Key.f10:
             with self.lock:
@@ -267,14 +288,21 @@ class Control(AbstractContextManager):
                     self.emergency = True
                     self.active = False
                     self.epoch = monotonic()
-                    self.apply({"s"} if self.brake_allowed(self.epoch) else RELEASED)
+                    focused = self.window is None or self.window.focused()
+                    self.apply({"s"} if focused and self.brake_allowed(self.epoch) else RELEASED)
 
     def release(self, key):
         if key == self.keyboard.Key.f8:
             with self.lock:
                 if not self.emergency:
+                    if not self.active and self.window and not self.window.bind():
+                        self._pause("window_lost", monotonic())
+                        return
+                    self.pause_reason = None
                     self.active = not self.active
                     self.epoch = monotonic()
+                    if self.active and self.progress:
+                        self.progress.reset(self.epoch)
                     self.apply(RELEASED)
                     print("ACTIVE" if self.active else "PAUSED", flush=True)
 
@@ -284,6 +312,8 @@ class Control(AbstractContextManager):
 
     def input_allowed(self, epoch):
         with self.lock:
+            if self.active and self.window and not self.window.focused():
+                self._pause('window_lost', monotonic())
             return self.active and not self.emergency and not self.done.is_set() and self.epoch == epoch
 
     def submit(self, sample):
@@ -304,6 +334,13 @@ class Control(AbstractContextManager):
                     now = monotonic()
                     sample = self.sample
                     speed = sample.current_speed(now)
+                    needs_focus = self.active or self.emergency or self.pause_reason not in (None, "window_lost")
+                    if self.window and needs_focus and not self.window.focused():
+                        if self.pause_reason != "window_lost":
+                            self._pause("window_lost", now)
+                        if self.emergency:
+                            self.done.set()
+                        continue
                     if self.emergency:
                         self.output_reason = "emergency"
                         confirmed = self.brake_reading == 0 and self.brake_stamp >= self.epoch
@@ -312,6 +349,10 @@ class Control(AbstractContextManager):
                             self.done.set()
                     elif self.active:
                         keys, reason = drive_decision(sample, now, self.epoch, analog=self.gamepad is not None)
+                        fault = reason if reason == "frame_timeout" else sample.reason
+                        if self.progress and self.progress.tick(now, sample.frame_id, fault):
+                            self._pause('no_progress_timeout', now)
+                            continue
                         if "reverse" in keys and not self.reverse_allowed(sample, now):
                             keys, reason = RELEASED, "recovery_stop"
                         if "s" in keys and (not self.brake_allowed(now) or
@@ -323,7 +364,14 @@ class Control(AbstractContextManager):
                             report = (sample, speed, self.held.copy(), reason)
                             next_report = now + 1/3
                     else:
-                        self.apply(RELEASED)
+                        keys = RELEASED
+                        if (self.pause_reason not in (None, "window_lost") and self.brake_reading
+                                and now-self.brake_stamp <= BRAKE_READING_TTL):
+                            if self.brake_allowed(now):
+                                keys = {"s"}
+                            elif self.brake_reading < MIN_BRAKE_SPEED:
+                                keys = {"space"}
+                        self.apply(keys)
                 if report:
                     self.report(*report)
         finally:

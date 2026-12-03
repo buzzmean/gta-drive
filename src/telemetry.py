@@ -27,9 +27,11 @@ def json_value(value):
 
 class TickLog:
     """One writer; filesystem latency does not block the input watchdog."""
-    def __init__(self, path):
+    def __init__(self, path, max_bytes=30*1024*1024, backups=4):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.file = open(path, "a", encoding="utf-8", errors="backslashreplace")
+        self.path = Path(path)
+        self.max_bytes, self.backups = max_bytes, backups
+        self.file = self.path.open("ab")
         self.queue = SimpleQueue()
         self.writer = Thread(target=self.write, daemon=True)
 
@@ -39,7 +41,7 @@ class TickLog:
 
     def emit(self, sample, event, **fields):
         now = monotonic()
-        if sample.frame_id:
+        if sample.frame_id or event == "paused":
             self.queue.put(dict(frame_id=sample.frame_id, monotonic_s=now, event=event,
                                 frame_age_ms=(now-sample.captured)*1000,
                                 model_age_ms=(now-sample.model_time)*1000, **fields))
@@ -51,7 +53,17 @@ class TickLog:
             except Exception as exc:
                 # Cyclic containers or broken custom mapping methods affect only this tick.
                 line = json.dumps({"event": "serialization_error", "error": type(exc).__name__})
-            self.file.write(line+"\n")
+            data = (line+"\n").encode("utf-8")
+            if len(data) > self.max_bytes:
+                data = b'{"event":"oversized_tick"}\n'
+            if self.file.tell() and self.file.tell()+len(data) > self.max_bytes:
+                self.file.close()
+                for index in range(self.backups, 0, -1):
+                    source = self.path if index == 1 else self.path.with_name(f"{self.path.name}.{index-1}")
+                    if source.exists():
+                        source.replace(self.path.with_name(f"{self.path.name}.{index}"))
+                self.file = self.path.open("ab")
+            self.file.write(data)
             self.file.flush()
 
     def __exit__(self, *exc):

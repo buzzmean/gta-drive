@@ -62,6 +62,15 @@ class GameActions:
         if not self.allowed():
             raise ActionCancelled()
 
+    def _hold(self, duration):
+        # Check focus and cancellation while the synthetic key/button is down.
+        remaining = duration
+        while remaining > 0:
+            interval = min(.008, remaining)
+            sleep(interval)
+            remaining -= interval
+            self._check()
+
     @staticmethod
     def _send(event):
         from pynput._util.win32 import SendInput
@@ -76,7 +85,7 @@ class GameActions:
         event.value.ki.dwFlags = KEYBDINPUT.UNICODE if unicode else KEYBDINPUT.SCANCODE
         self._send(event)
         try:
-            sleep(self.cfg["timing"]["key_hold"])
+            self._hold(self.cfg["timing"]["key_hold"])
         finally:
             event.value.ki.dwFlags |= KEYBDINPUT.KEYUP
             self._send(event)
@@ -92,7 +101,7 @@ class GameActions:
         self._check()
         self.menu_keyboard.send(key, True)
         try:
-            sleep(self.cfg["timing"]["key_hold"] if hold is None else hold)
+            self._hold(self.cfg["timing"]["key_hold"] if hold is None else hold)
         finally:
             self.menu_keyboard.send(key, False)
 
@@ -116,7 +125,7 @@ class GameActions:
         event.value.mi.dwFlags = down
         self._send(event)
         try:
-            sleep(self.cfg["timing"]["key_hold"])
+            self._hold(self.cfg["timing"]["key_hold"])
         finally:
             event.value.mi.dwFlags = up
             self._send(event)

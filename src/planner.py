@@ -127,7 +127,8 @@ class TaxiPlanner:
             self.diagnostics.update(state=state, reason=reason)
             return Motion(reason=reason)
 
-        if intent.motion in ("camera_align", "camera_misaligned", "input_pending", "calibrate"):
+        if intent.motion in ("low_hp", "damage_stop", "fuel_critical", "fuel_low_after_order",
+                             "window_lost", "stuck_unrecoverable", "no_progress_timeout", "camera_align", "camera_misaligned", "input_pending", "calibrate"):
             return stop(intent.motion)
         if scene.camera_misaligned and intent.motion != "stop":
             return stop("camera_misaligned")
@@ -184,10 +185,11 @@ class TaxiPlanner:
             elif not speed_estimated:
                 self.stall_since = None
                 self.pulses = 0
+        confirmed_failed = bool(available & self.failed)
         available -= self.failed
         if len(self.failed) >= 2 or not available:
             blocked = any(c.state == Corridor.BLOCKED for c in candidates)
-            return stop("attempts_exhausted" if len(self.failed) >= 2 else "no_confirmed_exit",
+            return stop("stuck_unrecoverable" if len(self.failed) >= 2 or confirmed_failed else "no_confirmed_exit",
                         Corridor.BLOCKED if blocked else Corridor.UNKNOWN)
 
         # Keep a confirmed choice while it remains feasible. GPS only ranks

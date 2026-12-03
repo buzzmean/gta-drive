@@ -157,13 +157,10 @@ def test_repair_priority_resume_and_cooldown(config):
     f = calibrated(config)
     f.enter(State.DRIVE_TO_DROPOFF, 0)
     damaged = replace(ROAD, health=.29, fuel=.06)
-    assert f.update(damaged, 30, 2).motion == "stop"
-    assert f.state == State.REPAIR
-    assert f.update(damaged, 0, 3).action == "/repaircar"
-    f.update(damaged, 0, 4)
-    assert f.state == State.DRIVE_TO_DROPOFF
-    f.update(damaged, 0, 5)
-    assert f.state == State.REFUEL
+    assert f.update(damaged, 30, 2).motion == "low_hp"
+    assert f.state == State.PAUSED and not f.control_ready
+    assert f.update(ROAD, 0, 3).action is None
+
 
 
 @pytest.mark.parametrize("urgent,by_timeout", [(True, False), (False, True)])
@@ -173,7 +170,10 @@ def test_station_queue_fill_and_restore(config, urgent, by_timeout):
         f.enter(State.DRIVE_TO_DROPOFF, 0)
         f.update(replace(ROAD, fuel=.14), 30, 0)
         assert f.state == State.DRIVE_TO_DROPOFF
-    low = replace(ROAD, fuel=.07 if urgent else .14)
+        # Exercise restoration of an existing refuelling mission.
+        f.job = f.state
+        f.enter(State.REFUEL, .5)
+    low = replace(ROAD, fuel=.14)
     assert f.update(low, 0, 1).action == "/gps"
     assert f.state == State.REFUEL
     assert f.update(low, 0, 2).action == "nearest_places"
@@ -186,14 +186,18 @@ def test_station_queue_fill_and_restore(config, urgent, by_timeout):
     assert f.update(occupied, 0, 6) == Intent()
     free = replace(occupied, pumps=(*occupied.pumps[:2], Pump(.75,.7,False)))
     assert f.update(free, 0, 7) == Intent("pump", pump_x=.75)
-    at_pump = replace(ZONE, fuel=.06, pumps=(Pump(.50,.83,False),))
+    at_pump = replace(ZONE, fuel=.12, pumps=(Pump(.50,.83,False),))
     assert f.update(at_pump, 3, 8).action is None
     assert f.update(at_pump, 0, 9).action == "engine"
     assert f.update(at_pump, 0, 11).action == "pump_interact"
     assert f.update(at_pump, None, 12).action == "full_tank"
     assert f.update(at_pump, None, 13).action is None
     done = 25 if by_timeout else 14
-    assert f.update(replace(at_pump, fuel=None if by_timeout else .95), None, done).action == "engine"
+    if by_timeout:
+        assert f.update(replace(at_pump, fuel=None), None, done).motion == "fuel_low_after_order"
+        assert f.state == State.PAUSED
+        return
+    assert f.update(replace(at_pump, fuel=.95), None, done).action == "engine"
     result = f.update(IDLE, 0, done+2)
     if urgent:
         assert result.action == "/cmenu"
@@ -494,7 +498,7 @@ def test_failed_exit_stays_excluded_and_retry_is_bounded(config):
             directions.append(m.steer)
         assert m.reverse_until == 0
     assert len(set(directions)) == 2 and len(p.failed) == 2
-    assert m.target == 0 and m.reason == "attempts_exhausted"
+    assert m.target == 0 and m.reason == "stuck_unrecoverable"
 
 
 def test_stuck_reverse_survives_inference_delay_and_one_missing_reading(monkeypatch):
@@ -656,7 +660,7 @@ def test_default_entry_runs_order_without_real_input(monkeypatch, config, tmp_pa
     monkeypatch.setattr(drive, "HUDPerception", lambda cfg: sensors)
     driver = SimpleNamespace(active=True, emergency=False, done=Mock(), epoch=0,
                              gamepad=None, submit=Mock(side_effect=samples.append), observe_speed=Mock(),
-                             input_allowed=lambda epoch: True, throttle_released=lambda: True, consume_throttle=lambda: False)
+                             pause_reason=None, observe_progress=Mock(), input_allowed=lambda epoch: True, throttle_released=lambda: True, consume_throttle=lambda: False)
     driver.done.is_set.return_value = False
     monkeypatch.setattr(drive, "Control", lambda *args, **kwargs: nullcontext(driver))
     def execute(action, frame, origin):
@@ -685,10 +689,9 @@ def test_repair_during_station_queue(config):
     f = calibrated(config)
     f.enter(State.REFUEL,0,"queue")
     busy = replace(ZONE, health=.29, pumps=(Pump(.5,.8,True),))
-    assert f.update(busy,0,10).action == "/repaircar"
-    f.update(busy,0,11)
-    assert (f.state,f.phase) == (State.REFUEL,"queue")
-    assert f.update(busy,0,12) == Intent()
+    assert f.update(busy,0,10).motion == "low_hp"
+    assert f.update(IDLE,0,11).action is None and f.state == State.PAUSED
+
 
 
 def test_pad_guard_releases_lt_on_increasing_speed(monkeypatch):

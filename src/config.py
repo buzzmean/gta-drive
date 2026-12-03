@@ -31,6 +31,24 @@ def load_config(path=DEFAULT_CONFIG):
     for x, y in [*config["ui_clicks"].values(), config["hud"]["map_center"]]:
         if not (0 <= x <= 1 and 0 <= y <= 1):
             raise ValueError("Invalid normalized point")
+    safety = config.setdefault("supervision", {})
+    for key, default in (("fuel_low_after_order", .25), ("fuel_critical", .10), ("hp_critical", .30),
+                         ("damage_drop", .18), ("damage_window_s", 2.), ("no_progress_s", 120.),
+                         ("critical_failures", 5), ("game_executables", ["gta_sa.exe", "amazing.exe", "amazing_game.exe"])):
+        safety.setdefault(key, default)
+    if not (0 < safety["fuel_critical"] < safety["fuel_low_after_order"] <= 1
+            and 0 < safety["hp_critical"] <= 1 and 0 < safety["damage_drop"] <= 1
+            and safety["damage_window_s"] > 0 and safety["no_progress_s"] > 0
+            and type(safety["critical_failures"]) is int and safety["critical_failures"] > 0
+            and isinstance(safety["game_executables"], list) and safety["game_executables"]
+            and all(isinstance(s, str) and s.lower().endswith(".exe") for s in safety["game_executables"])):
+        raise ValueError("Invalid supervision settings")
+    log = config.setdefault("telemetry", {})
+    log.setdefault("max_bytes", 30*1024*1024)
+    log.setdefault("backups", 4)
+    if not (type(log["max_bytes"]) is int and log["max_bytes"] >= 256
+            and type(log["backups"]) is int and 1 <= log["backups"] <= 20):
+        raise ValueError("Invalid log rotation settings")
     preflight = config.setdefault("preflight", {"frames": 3, "max_gap": .6, "min_hp": .30, "min_fuel": .15})
     if not (type(preflight["frames"]) is int and preflight["frames"] >= 3
             and 0 < preflight["max_gap"] <= .6

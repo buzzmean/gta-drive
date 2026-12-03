@@ -1,9 +1,11 @@
 """Taxi mission state. One observation produces at most one UI operation."""
+from collections import deque
 from dataclasses import dataclass
 from enum import StrEnum
 
 
 class State(StrEnum):
+    PAUSED = "PAUSED"
     CALIBRATE = "CALIBRATE"
     COMPLETE = "COMPLETE"
     TAKE_ORDER = "TAKE_ORDER"
@@ -59,9 +61,52 @@ class TaxiFSM:
         self.uturn_after = 0.
         self.order_id = 0
         self.stopped = False
+        self.safety = config["supervision"]
+        self.hp_samples = deque()
+        self.fuel_due = False
+        self.pause_reason = None
         self.camera = config["camera"]
         self.reset_camera()
         self.road_frames = 0
+
+    def pause(self, reason):
+        if self.state != State.PAUSED:
+            self.invalidate()
+            self.state, self.phase = State.PAUSED, "stop"
+            self.pause_reason = reason
+        return Intent(self.pause_reason)
+
+    def resume(self):
+        if self.state == State.PAUSED:
+            self.state, self.phase = State.CALIBRATE, "check"
+            self.pause_reason = None
+            self.hp_samples.clear()
+
+    def vital_issue(self, hud, now):
+        if hud.health is not None and hud.health < self.safety["hp_critical"]:
+            return "low_hp"
+        if hud.fuel is not None:
+            if hud.fuel <= self.safety["fuel_critical"]:
+                return "fuel_critical"
+            if hud.fuel <= self.safety["fuel_low_after_order"]:
+                self.fuel_due = True
+            elif self.state == State.REFUEL or (self.state == State.CALIBRATE and
+                    (not self.resume_stage or self.resume_stage[0] in (State.TAKE_ORDER, State.COMPLETE))):
+                self.fuel_due = False
+        if hud.health is not None:
+            cut = now-self.safety["damage_window_s"]
+            while self.hp_samples and self.hp_samples[0][0] < cut:
+                self.hp_samples.popleft()
+            if any(hp-hud.health >= self.safety["damage_drop"] for _, hp in self.hp_samples):
+                return "damage_stop"
+            if not self.hp_samples or self.hp_samples[-1][0] != now:
+                self.hp_samples.append((now, hud.health))
+        if self.state == State.CALIBRATE and self.fuel_due and hud.fuel is not None and hud.fuel <= self.preflight["min_fuel"]:
+            return "fuel_low_after_order"
+        initial_refuel = self.state == State.TAKE_ORDER and self.phase == "open" and self.order_id == 0
+        if self.fuel_due and self.state in (State.TAKE_ORDER, State.COMPLETE) and not initial_refuel:
+            return "fuel_low_after_order"
+        return None
 
     def invalidate(self):
         if self.state != State.CALIBRATE:
@@ -209,11 +254,20 @@ class TaxiFSM:
             return Intent("uturn", turn_direction=self.turn_direction)
         return Intent("drive")
 
-    def update(self, hud, speed, now, *, access_blocked=False, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, input_ready=True, fresh=True):
+    def update(self, hud, speed, now, *, access_blocked=False, on_road=True, event=None, stop=False, accepted=False, camera_issue=None, lane_offset=None, input_ready=True, fresh=True, vital_time=None):
         self.stopped |= stop
         if self.stopped:
             self.control_ready = False
             return Intent()
+        if self.state == State.PAUSED:
+            return Intent(self.pause_reason)
+        issue = self.vital_issue(hud, now if vital_time is None else vital_time) if fresh else None
+        if issue:
+            return self.pause(issue)
+        if (fresh and self.fuel_due and self.control_ready and self.state == State.TAKE_ORDER
+                and self.phase == "open" and input_ready and speed == 0 and not camera_issue):
+            self.job = State.TAKE_ORDER
+            self.enter(State.REFUEL, now)
         if self.state == State.COMPLETE:
             self.resume_stage = None
             self.state = State.CALIBRATE
@@ -250,11 +304,6 @@ class TaxiFSM:
                 self.since = now-elapsed
             return Intent()
 
-        if (self.state != State.REFUEL and now >= self.fuel_after and hud.fuel is not None
-                and (hud.fuel < self.d["urgent_fuel"] or
-                     (self.state == State.TAKE_ORDER and hud.fuel < self.d["fuel_threshold"]))):
-            self.job = self.state
-            self.enter(State.REFUEL, now)
         age = now-self.since
         nav = hud.nav
         visible = nav.gps_angle is not None
@@ -374,6 +423,9 @@ class TaxiFSM:
             return self.phase_to("fill", now, "full_tank")
         if p == "fill" and ((hud.fuel is not None and hud.fuel > self.d["full_fuel"])
                             or age >= self.t["refuel_timeout"]):
+            if hud.fuel is None or hud.fuel <= self.safety["fuel_low_after_order"]:
+                return self.pause("fuel_low_after_order")
+            self.fuel_due = False
             self.fuel_after = now+self.t["refuel_retry"]
             self.pump_x = None
             return self.phase_to("restart", now, "engine")

@@ -84,7 +84,8 @@ def test_recorded_parking_episodes(monkeypatch):
     camera = load_config()["camera"]
     assert (camera["mode"], camera["max_attempts"], camera["settle_seconds"]) == ("third_person", 16, .5)
     assert 0 < len(requests) <= camera["max_attempts"]
-    assert all(r["state"] == "CALIBRATE" and not r["control_ready"] and r["action"] != "/cmenu" for r in rows)
+    assert all(r["state"] in ("CALIBRATE", "PAUSED") and not r["control_ready"] and r["action"] != "/cmenu" for r in rows)
+    assert rows[-1]["state"] == "PAUSED" and rows[-1]["reason"] == "damage_stop"
     assert all(r["camera_misaligned"] and r["corridor"]["state"] == "UNKNOWN" for r in rows)
     for episode in (rows[:12], rows[12:]):
         assert all(r["applied"] == [] and r["adapter"] == "dry-run" for r in episode)
@@ -366,7 +367,7 @@ def test_failed_preflight_requires_new_consecutive_samples(failure):
     mission.update(HUD_ROUTE, 0, 0)
     mission.update(HUD_ROUTE, 0, .1)
     t = .9 if failure == "gap" else .2
-    hud = replace(HUD_ROUTE, fuel=.08 if failure == "fuel" else .8,
+    hud = replace(HUD_ROUTE, fuel=None if failure == "fuel" else .8,
                   health=None if failure == "hp" else .9)
     out = mission.update(hud, None if failure == "speed" else 0, t,
                          camera_issue="oblique_ego_view" if failure == "camera" else None,

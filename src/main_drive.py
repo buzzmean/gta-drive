@@ -10,6 +10,7 @@ import cv2
 from .ai_perception import Perception, create_preview_window, overlay
 from .capture import LiveScreenCapture, VideoFileCapture, crop, rectangle
 from .control import Control, Sample
+from .watchdog import GameWindow, ProgressWatchdog
 from .telemetry import TickLog
 from .route_follower import RouteFollower
 from .speedometer import SpeedHistory, Speedometer
@@ -85,15 +86,17 @@ def main(argv=None):
         if preview:
             control = None
             if taxi:
-                trace = stack.enter_context(TickLog(args.tick_log))
+                trace = stack.enter_context(TickLog(args.tick_log, **cfg['telemetry']))
             window = "GTA AI preview"
             create_preview_window(window)
             cv2.resizeWindow(window, 800, 450)
             cv2.setWindowProperty(window, cv2.WND_PROP_TOPMOST, 1)
             stack.callback(cv2.destroyAllWindows)
         else:
-            trace = stack.enter_context(TickLog(args.tick_log))
-            control = stack.enter_context(Control(report_control, prefer_gamepad=taxi))
+            trace = stack.enter_context(TickLog(args.tick_log, **cfg['telemetry']))
+            control = stack.enter_context(Control(
+                report_control, prefer_gamepad=taxi, window=GameWindow(cfg['supervision']['game_executables']),
+                progress=ProgressWatchdog(cfg['supervision']) if taxi else None))
             control.trace = trace
             if taxi:
                 worker = InputWorker(control, cfg)
@@ -184,10 +187,14 @@ def main(argv=None):
                     if epoch != control.epoch:
                         mission.reset_camera()
                 if not control.active or captured < control.epoch:
+                    if control.pause_reason:
+                        worker.cancelled.set()
+                        mission.pause(control.pause_reason)
                     previous_time = None
                     planner.reset()
                     continue
                 if control.epoch != previous_epoch:
+                    mission.resume()
                     mission.invalidate()
                     mission.begin_camera_check()
                     previous_time = None
@@ -204,6 +211,13 @@ def main(argv=None):
                 blocked = scene.lane is None or any(
                     obj.distance <= cfg["driving"]["stop_distance_m"] and obj.name != "traffic light"
                     for obj in scene.objects)
+                if monotonic()-captured <= .6:
+                    issue = mission.vital_issue(instruments, captured)
+                    if issue:
+                        worker.cancelled.set()
+                        mission.pause(issue)
+                        control.pause(issue, previous_epoch)
+                        continue
                 event = None
                 if (receipts and pending is None and completed is None and monotonic()-captured <= .6
                         and mission.state in (State.TAKE_ORDER, State.PICKUP, State.DRIVE_TO_DROPOFF)):
@@ -243,7 +257,7 @@ def main(argv=None):
                                             on_road=planner.on_road(scene) and any(
                                                 evaluate(scene, d).state == Corridor.CONFIRMED for d in (0,-1,1)),
                                             event=event, camera_issue=scene.camera_issue,
-                                            input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
+                                            vital_time=captured, input_ready=control.input_allowed(previous_epoch) and control.throttle_released(),
                                             lane_offset=scene.lane.lane_offset if scene.lane else None,
                                             accepted=receipts is not None and receipts.accepted(mission.order_id+1, mission_time))
                 red = any(obj.name == "traffic light" and obj.distance <= cfg["driving"]["lookahead_m"]
@@ -251,6 +265,19 @@ def main(argv=None):
                 motion = planner.decide(scene, instruments, intent, speed, captured, red,
                                         recovery_enabled=mission.on_delivery_leg, speed_estimated=reading is None,
                                         throttle_applied=control.consume_throttle())
+                if motion.reason == "stuck_unrecoverable" or mission.state == State.PAUSED:
+                    worker.cancelled.set()
+                    mission.pause(motion.reason)
+                    control.pause(mission.pause_reason, previous_epoch)
+                    continue
+                stage = {State.DRIVE_TO_PICKUP: 1, State.PICKUP: 2,
+                         State.DRIVE_TO_DROPOFF: 3, State.COMPLETE: 4}.get(mission.state, 0)
+                following_route = mission.on_delivery_leg or (mission.state == State.REFUEL and mission.phase in ('navigate', 'queue'))
+                moving = (following_route and reading is not None and reading >= 3
+                          and scene.visual_motion is not None and scene.visual_motion >= 1
+                          and instruments.nav.has_route_line and not scene.camera_misaligned)
+                control.observe_progress(previous_epoch, captured, mission.order_id, stage, moving,
+                                         instruments.nav.route_bits)
                 if motion.reason != "lane_lost":
                     lane_missing_since = None
                 elif lane_missing_since is None:

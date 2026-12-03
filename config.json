@@ -1,4 +1,11 @@
 {
+  "supervision": {
+    "fuel_low_after_order": 0.25, "fuel_critical": 0.10, "hp_critical": 0.30,
+    "damage_drop": 0.18, "damage_window_s": 2.0,
+    "no_progress_s": 120, "critical_failures": 5,
+    "game_executables": ["gta_sa.exe", "amazing.exe", "amazing_game.exe"]
+  },
+  "telemetry": {"max_bytes": 31457280, "backups": 4},
   "preflight": {"frames": 3, "max_gap": 0.6, "min_hp": 0.30, "min_fuel": 0.15},
   "order_receipts": {
     "roi_xywh": [0.005, 0.115, 0.48, 0.035],

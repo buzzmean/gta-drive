@@ -171,7 +171,7 @@ class TaxiPlanner:
                       for d in (0, -1, 1)]
         available = {c.direction for c in candidates if c.state == Corridor.CONFIRMED}
         appearance_access = candidates[0].reason == "appearance_supported_asphalt"
-        self.access_frames = self.access_frames+1 if appearance_access else 0
+        self.access_frames = self.access_frames+1 if candidates[0].state == Corridor.CONFIRMED and not scene.camera_issue else 0
         if appearance_access:
             available.intersection_update({0})
         self.diagnostics = dict(state="UNKNOWN", candidates=[vars(c) for c in candidates],
@@ -443,6 +443,8 @@ class TaxiPlanner:
             target = min(target, 10.)
             steer = 0.  # Only the straight strip has been verified.
             reason = "appearance_supported_access"
+        if scene.rear_view_tracked:
+            target = min(target, 10.)
         if can_reverse and speed <= 2 and target >= 10:
             if self.demand_since is None:
                 self.demand_since = now

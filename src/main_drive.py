@@ -166,6 +166,8 @@ def main(argv=None):
                     worker.cancelled.set()
                 control.submit(Sample(captured, speed, speeds.last_valid, 0, 0, None, "emergency"))
                 continue
+            ai.allow_rear_tracking = bool(taxi and control is not None and control.active
+                                          and control.epoch == previous_epoch and mission.control_ready)
             scene = ai.analyze(frame)
             model_time = monotonic()
             if taxi:
@@ -408,6 +410,8 @@ def main(argv=None):
                            personal_work=instruments.personal_work, order_menu_active=mission.order_menu_active,
                            engine_running=instruments.engine_running, engine_start_pending=mission.engine_wait is not None,
                            camera_misaligned=scene.camera_misaligned, camera_issue=scene.camera_issue,
+                           camera_raw_issue=scene.camera_raw_issue, rear_view_tracked=scene.rear_view_tracked,
+                           rear_tracking_inliers=scene.rear_tracking_inliers,
                            camera_phase=mission.camera_phase, attempt=mission.camera_attempts, cycle_view=mission.cycle_view_now,
                            visual_motion=scene.visual_motion, order_id=mission.order_id, paid_orders=mission.paid_orders,
                            action=motion.action or intent.action, previous_state=before.state.value,

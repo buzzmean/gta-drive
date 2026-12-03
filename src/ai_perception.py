@@ -12,7 +12,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .corridor import (hood_view_issue, third_person_issue, appearance_supported_pavement,
-                      observed_access_body, parking_side_candidate, Corridor)
+                      observed_access_body, parking_side_candidate, Corridor, RearViewContinuity)
 from .config import DEFAULT_EGO_MASK
 
 
@@ -235,6 +235,9 @@ class Scene:
     rear_grass: tuple[bool, bool] = (False, False)
     access_road: np.ndarray | None = None
     access_ego_mask: tuple | None = None
+    camera_raw_issue: str | None = None
+    rear_view_tracked: bool = False
+    rear_tracking_inliers: int = 0
 
     @property
     def camera_misaligned(self):
@@ -252,6 +255,7 @@ class Scene:
 
 
 class Perception:
+    allow_rear_tracking = False
     auto_align = False
     require_taillights = False
     camera_mode = "third_person"
@@ -261,6 +265,7 @@ class Perception:
         self.segment = Model(Path(directory) / "twinlitenet.onnx", cpu)
         self.detect = Model(Path(directory) / "yolov8n.onnx", cpu)
         self.previous_view = None
+        self.rear_view = RearViewContinuity()
         self.fov = fov
 
     def analyze(self, frame):
@@ -306,8 +311,15 @@ class Perception:
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
                                    self.require_taillights) if self.auto_align else None
+        raw_issue = issue
+        if self.auto_align and self.require_taillights:
+            issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking)
         scene = Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
                       motion, issue, ego_box, ego_mask=self.ego_mask, rear_grass=tuple(ground))
+        scene.camera_raw_issue = raw_issue
+        if self.auto_align and self.require_taillights:
+            scene.rear_view_tracked = self.rear_view.tracked
+            scene.rear_tracking_inliers = self.rear_view.inliers
         if self.auto_align and self.require_taillights and issue is None:
             front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
             # Preserve established connected model paths before considering

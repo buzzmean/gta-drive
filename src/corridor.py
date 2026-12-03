@@ -64,6 +64,65 @@ def paired_tail_lights(frame, box):
                for lx, ly, la in lenses for rx, ry, ra in lenses)
 
 
+class RearViewContinuity:
+    """Briefly bridge smoke over red lenses using an already verified rear body.
+
+    Never establishes calibration and never refreshes its lease from tracking.
+    Raw oblique evidence invalidates the reference immediately.
+    """
+    def __init__(self):
+        from time import monotonic
+        self.clock = monotonic
+        self.reference = None
+        self.stamp = float("-inf")
+        self.tracked = False
+        self.inliers = 0
+        self.orb = cv2.ORB_create(nfeatures=1200, edgeThreshold=8, fastThreshold=8)
+
+    def update(self, frame, issue, mask, enabled=False):
+        now = self.clock()
+        self.tracked, self.inliers = False, 0
+        if issue not in (None, "rear_lights_unconfirmed"):
+            self.reference = None
+            return issue
+        if issue and (not enabled or self.reference is None or not 0 <= now-self.stamp <= 2.):
+            return issue
+        gray = cv2.cvtColor(cv2.resize(frame, (960, 540)), cv2.COLOR_BGR2GRAY)
+        roi = np.zeros_like(gray)
+        left, top, right, bottom = mask
+        roi[int((top+.04)*540):int((bottom-.03)*540), int(left*960):int(right*960)] = 255
+        points, descriptors = self.orb.detectAndCompute(gray, roi)
+        if issue is None:
+            self.reference = (points, descriptors) if descriptors is not None else None
+            self.stamp = now
+            return None
+        old_points, old_descriptors = self.reference
+        if descriptors is None or len(descriptors) < 2:
+            return issue
+        pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(old_descriptors, descriptors, k=2)
+        matches = [pair[0] for pair in pairs if len(pair) == 2 and pair[0].distance < .75*pair[1].distance]
+        if len(matches) < 20:
+            return issue
+        source = np.float32([old_points[m.queryIdx].pt for m in matches])
+        dest = np.float32([points[m.trainIdx].pt for m in matches])
+        transform, votes = cv2.estimateAffinePartial2D(source, dest, method=cv2.RANSAC,
+                                                      ransacReprojThreshold=2.)
+        if transform is None or votes is None:
+            return issue
+        valid = votes.ravel() > 0
+        self.inliers = int(valid.sum())
+        if self.inliers < 20 or valid.mean() < .35:
+            return issue
+        spread = np.ptp(source[valid], axis=0)
+        scale = np.hypot(transform[0, 0], transform[1, 0])
+        angle = abs(np.degrees(np.arctan2(transform[1, 0], transform[0, 0])))
+        if (spread[0] < 96 or spread[1] < 32 or not .95 <= scale <= 1.05
+                or angle > 3 or np.max(np.abs(transform[:, 2])) > 15):
+            return issue
+        self.tracked = True
+        return None
+
+
 def wide_rear_visible(frame, box):
     """Corroborate a wide box using bilateral body texture and paired red lamps."""
     if frame is None:

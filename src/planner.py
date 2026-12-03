@@ -90,6 +90,8 @@ class TaxiPlanner:
         self.forward_progress_m = 0.
         self.last_progress_speed = None
         self.forward_progress_allowed = True
+        self.had_forward_motion = False
+        self.unknown_exit_since = None
         self.exhausted = False
         self.reverse_attempts = 0
         self.last_throttle = None
@@ -173,6 +175,7 @@ class TaxiPlanner:
             self.demand_since = None
             self.pending, self.confirmations = None, 0
             self.access_frames = 0
+            self.unknown_exit_since = None
         self.last_decision = now
         candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
                       for d in (0, -1, 1)]
@@ -186,6 +189,8 @@ class TaxiPlanner:
                                 recovery_attempts=self.reverse_attempts, forward_progress_m=self.forward_progress_m)
         def stop(reason, state=Corridor.UNKNOWN):
             self.demand_since = None
+            if reason != "no_confirmed_exit":
+                self.unknown_exit_since = None
             self.reverse_until = 0.
             self.choice = self.pending = None
             self.confirmations = 0
@@ -231,6 +236,9 @@ class TaxiPlanner:
         # A failed corridor remains excluded through missing observations,
         # stops and OCR dropouts. Only sustained observed travel clears it.
         moving = scene.visual_motion
+        if (not speed_estimated and speed >= 3 and previous_reason in
+                ("navigate", "pass", "join_road", "appearance_supported_access")):
+            self.had_forward_motion = True
         if previous_reason in ("stuck_reverse", "uturn_reverse"):
             self.forward_progress_allowed = False
         elif speed <= 1 and not speed_estimated and previous_reason != "recovery_stop":
@@ -374,6 +382,30 @@ class TaxiPlanner:
                 available.discard(0)
         elif following and not parking_access and lane and abs(offset) > .15:
             available.discard(-int(np.sign(offset)))
+        # A safety stop with no forward witness must not disable bounded
+        # repositioning forever. Require earlier travel and visible rear ground;
+        # unlike collision recovery this never overrides unknown rear evidence.
+        if (following and not available and can_reverse and not speed_estimated
+                and speed <= 2 and self.had_forward_motion):
+            if self.unknown_exit_since is None:
+                self.unknown_exit_since = now
+            elif now-self.unknown_exit_since >= self.d["unknown_exit_recovery_s"]:
+                if self.reverse_attempts >= self.d["max_reverse_attempts"]:
+                    self.exhausted = True
+                    return stop("stuck_unrecoverable")
+                side = -int(np.sign(desired)) if abs(desired) >= .35 else self.road_side or 1
+                until = now+self.d["reverse_seconds"]
+                reverse = self.recovery_reverse(scene, speed, side*.65, until, stalled=False)
+                if reverse is not None:
+                    self.reverse_attempts += 1
+                    self.reverse_until, self.reverse_steer = until, side*.65
+                    self.reverse_from_demand = False
+                    self.unknown_exit_since = None
+                    return reverse
+        else:
+            self.unknown_exit_since = None
+        self.diagnostics["unknown_exit_seconds"] = (0. if self.unknown_exit_since is None
+                                                    else now-self.unknown_exit_since)
         confirmed_failed = bool(available & self.failed)
         available -= self.failed
         if len(self.failed) >= 2 or not available:

@@ -237,6 +237,32 @@ def curved_pavement(scene, direction, reach=1.):
     return False
 
 
+def observed_access_body(frame, fallback=DEFAULT_EGO_MASK):
+    """Locate the dark roof/body core to adjust the near access search height.
+
+    This does NOT establish rear orientation. The caller must verify it first.
+    Reject components touching the search boundary (night scenery/road) and
+    fall back to the configured mask when body evidence is ambiguous.
+    """
+    image = cv2.resize(frame, (480, 270), interpolation=cv2.INTER_AREA)
+    dark = (cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 2] < 55).astype(np.uint8)
+    dark[:81] = dark[248:] = 0
+    dark[:, :120] = dark[:, 360:] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+    votes = np.bincount(labels[162:194, 211:269].ravel(), minlength=count)
+    votes[0] = 0
+    selected = int(votes.argmax())
+    x, y, width, height, area = stats[selected]
+    if (votes[selected] < 200 or x <= 120 or x+width >= 360 or y <= 81 or y+height >= 248
+            or not 60 <= width <= 180 or not 45 <= height <= 140
+            or area < .40*width*height or abs(x+width/2-240) > 40):
+        return fallback
+    left, _, right, bottom = fallback
+    # Keep conservative full width and bottom; only move the roof to actual
+    # evidence. The body narrows toward the roof rather than forming a box.
+    return min(left, x/480), y/270, max(right, (x+width)/480), max(bottom, (y+height)/270)
+
+
 def appearance_supported_pavement(frame, road, mask=DEFAULT_EGO_MASK):
     """Extend neutral asphalt seeds by connected colour, only for slow access.
 
@@ -250,7 +276,7 @@ def appearance_supported_pavement(frame, road, mask=DEFAULT_EGO_MASK):
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
     neutral = (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 45) & (hsv[:, :, 2] < 160)
     domain = np.zeros(raw.shape, bool)
-    domain[round(.36*270):round(.87*270), round(.16*480):round(.83*480)] = True
+    domain[round(.36*270):round(.96*270), round(.16*480):round(.83*480)] = True
     left, top, right, bottom = mask
     domain[round(top*270):round(bottom*270), round(left*480):round(right*480)] = False
     seeds = (raw > 0) & neutral & domain
@@ -262,8 +288,17 @@ def appearance_supported_pavement(frame, road, mask=DEFAULT_EGO_MASK):
     similar[:round(.24*270)] = False
     similar[:, :round(.16*480)] = False
     similar[:, round(.83*480):] = False
-    similar[round(bottom*270):] = False
-    similar[int(np.ceil(top*270)):round(bottom*270), round(left*480):round(right*480)] = False
+    similar[round(.96*270):] = False
+    inset = .25*(right-left)
+    shoulder = top+.33*(bottom-top)
+    body = np.array([(left+inset, top), (right-inset, top),
+                     (right, shoulder), (right, bottom),
+                     (left, bottom), (left, shoulder)])
+    body = np.ceil(body*np.array([480, 270])).astype(np.int32)
+    # A rectangle severs real pavement beside a tapered roof at low pitch.
+    # The colour test still rejects dark body pixels outside this exclusion.
+    similar = similar.astype(np.uint8)
+    cv2.fillPoly(similar, [body], 0)
     count, labels, _, _ = cv2.connectedComponentsWithStats(similar.astype(np.uint8))
     if count <= 1:
         return None
@@ -291,9 +326,38 @@ def forward_candidate(scene, direction, lookahead_m=35.):
     visible = road[int((roof-.12)*h):int(roof*h), int(left*w):int(right*w)]
     if visible.size and visible.mean() >= .30:
         return Candidate(direction, Corridor.CONFIRMED, "visible_asphalt")
-    if direction == 0 and scene.access_road is not None:
-        strip = scene.access_road[int((roof-.12)*h):int(roof*h), int(.43*w):int(.57*w)]
-        if strip.size and np.all(strip.mean(axis=1) >= .85):
+    if (direction == 0 and scene.access_road is not None
+            and np.count_nonzero((road > 0) & (scene.access_road > 0)) >= .006*road.size):
+        access_roof = (scene.access_ego_mask or scene.ego_mask)[1]
+        # A low camera has a short visible road band below distant buildings.
+        # Search backward from the observed roof, not from a fixed horizon.
+        # Every row of the near tube must be supported; never skip a gap.
+        near = max(0, int((access_roof-.012)*h))
+        far = max(0, int((access_roof-.20)*h))
+        strip = scene.access_road[far:near, int(.43*w):int(.57*w)]
+        valid = strip.mean(axis=1) >= .85 if strip.size else np.array([], bool)
+        run = 0
+        for supported in valid[::-1]:
+            if not supported:
+                break
+            run += 1
+        # A nearer patch must not hide a gap with pavement visible beyond it.
+        interrupted = run > 0 and np.any(valid[:max(0, len(valid)-run-1)])
+        # Beyond the straight near tube, a bend may leave the centre column,
+        # but the same component must still provide a vehicle-width opening
+        # on EVERY row. A transverse wall/grass gap cannot become a horizon.
+        opening = True
+        # Align the far edge to the source mask grid rather than testing a
+        # fractional first row introduced by nearest-neighbour upsampling.
+        approach_far = max(0, int(np.ceil((access_roof-.10)*270)*h/270))
+        approach = scene.access_road[approach_far:near,
+                                     int(.28*w):int(.72*w)]
+        for i, row in enumerate(approach):
+            edges = np.flatnonzero(np.diff(np.r_[False, row > 0, False])).reshape(-1, 2)
+            if not len(edges) or np.max(edges[:, 1]-edges[:, 0]) < (.04+.04*i/max(1, len(approach)-1))*w:
+                opening = False
+                break
+        if run >= max(2, round(.04*h)) and not interrupted and opening:
             return Candidate(0, Corridor.CONFIRMED, "appearance_supported_asphalt")
     if direction == 0 and scene.lane and abs(scene.lane.lane_offset) <= .25:
         # The hood can hide the bottom of the rectangular search band. Check

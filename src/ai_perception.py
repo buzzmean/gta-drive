@@ -11,7 +11,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from .corridor import hood_view_issue, third_person_issue, appearance_supported_pavement
+from .corridor import (hood_view_issue, third_person_issue, appearance_supported_pavement,
+                      observed_access_body, parking_side_candidate, Corridor)
 from .config import DEFAULT_EGO_MASK
 
 
@@ -233,6 +234,7 @@ class Scene:
     ego_mask: tuple = DEFAULT_EGO_MASK
     rear_grass: tuple[bool, bool] = (False, False)
     access_road: np.ndarray | None = None
+    access_ego_mask: tuple | None = None
 
     @property
     def camera_misaligned(self):
@@ -304,14 +306,18 @@ class Perception:
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
                                    self.require_taillights) if self.auto_align else None
-        access = None
+        scene = Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
+                      motion, issue, ego_box, ego_mask=self.ego_mask, rear_grass=tuple(ground))
         if self.auto_align and self.require_taillights and issue is None:
             front = road[int((top-.12)*h):int(top*h), int(.405*w):int(.595*w)]
-            if front.size and front.mean() < .30:
-                access = appearance_supported_pavement(frame, road, self.ego_mask)
-        return Scene(road, lines, lane_geometry(road, lines, body), objects, provider, ms,
-                     motion, issue, ego_box, ego_mask=self.ego_mask,
-                     rear_grass=tuple(ground), access_road=access)
+            # Preserve established connected model paths before considering
+            # appearance evidence. This fallback must not override a side exit.
+            model_path = any(parking_side_candidate(scene, d).state == Corridor.CONFIRMED
+                             for d in (-1, 1))
+            if front.size and front.mean() < .30 and not model_path:
+                scene.access_ego_mask = observed_access_body(frame, self.ego_mask)
+                scene.access_road = appearance_supported_pavement(frame, road, scene.access_ego_mask)
+        return scene
 
 
 def overlay(frame, scene, status=""):

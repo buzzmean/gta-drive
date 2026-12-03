@@ -244,7 +244,7 @@ class TaxiPlanner:
             parking_access = bool(available)
         # A courtyard lane offset points toward a visible patch; it is not
         # evidence that a moving car has overshot the edge of a road.
-        edge = following and not parking_access and lane is not None and abs(offset) > self.d["edge_return_offset"]
+        edge = following and not parking_access and not appearance_access and lane is not None and abs(offset) > self.d["edge_return_offset"]
         return_side = -int(np.sign(offset)) if edge else 0
         if following and lane and abs(offset) > .08 and available:
             self.road_side = return_side or int(np.sign(offset))
@@ -346,7 +346,7 @@ class TaxiPlanner:
 
         # Keep a confirmed choice while it remains feasible. GPS only ranks
         # admissible alternatives; a checkpoint bearing never opens a corridor.
-        fork = (scene.lane is not None and abs(scene.lane.lane_offset) <= .15 and scene.lane.lane_offset*desired >= 0 and nav.has_route_line
+        fork = (not appearance_access and scene.lane is not None and abs(scene.lane.lane_offset) <= .15 and scene.lane.lane_offset*desired >= 0 and nav.has_route_line
                 and abs(desired) >= .35 and self.branch_ahead(scene.drivable_area, desired))
         route_side = int(np.sign(desired))
         if behind and following and lane and abs(offset) <= .25 and 0 in available:

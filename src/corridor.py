@@ -681,3 +681,30 @@ def orange_front_hood(frame):
         return False
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     return bool((cv2.inRange(hsv, (10,100,70), (40,255,255)) > 0).mean() > .20)
+
+
+def junction_side_candidate(scene, direction):
+    """A near T-junction: ending forward asphalt and continuous cross-road.
+
+    Use a freshly measured body roof; the configured roof can be above the
+    cross-road after the chase camera zooms. No colour-only or cached ground.
+    """
+    if scene.camera_issue or scene.observed_body is None or scene.camera_mode != "third_person":
+        return Candidate(direction,Corridor.UNKNOWN,"junction_view_unknown")
+    h,w=scene.drivable_area.shape
+    roof=scene.observed_body[1]/h-.03
+    if not .38 <= roof <= .52:
+        return Candidate(direction,Corridor.UNKNOWN,"junction_roof_unknown")
+    road=scene.drivable_area
+    ahead=road[int((roof-.10)*h):int((roof-.03)*h),int(.43*w):int(.57*w)]
+    sides=[road[int((roof+.01)*h):int((roof+.055)*h),int(lo*w):int(hi*w)]
+           for lo,hi in ((.20,.36),(.65,.80))]
+    if (not ahead.size or ahead.mean() > .45
+            or any(not side.size or side.mean()<.80 for side in sides)):
+        return Candidate(direction,Corridor.UNKNOWN,"cross_road_unconfirmed")
+    from dataclasses import replace
+    mask=(scene.ego_mask[0],roof,scene.ego_mask[2],scene.ego_mask[3])
+    candidate=_parking_side_candidate(replace(scene,ego_mask=mask),direction,reach=0.)
+    if candidate.state==Corridor.CONFIRMED:
+        return Candidate(direction,Corridor.CONFIRMED,"junction_side_tube")
+    return candidate

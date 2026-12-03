@@ -67,6 +67,7 @@
     "recovery_flow_px_per_s": 1.0,
     "unknown_exit_recovery_s": 3.0,
     "junction_speed": 12.0,
+    "junction_turn_speed": 10.0, "junction_turn_timeout_s": 8.0,
     "junction_hold_s": 5.0,
     "stuck_seconds": 1.6,
     "yard_speed": 16,

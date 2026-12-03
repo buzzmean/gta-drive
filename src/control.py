@@ -136,7 +136,7 @@ def drive_decision(sample, now, epoch, analog=False):
         if abs(sample.steering) >= STEER_DEAD_ZONE:
             keys.add("d" if sample.steering > 0 else "a")
     if (sample.reason in ("red_light", "close_obstacle", "pedestrian", "no_confirmed_exit", "stuck_unrecoverable",
-                          "camera_align", "camera_misaligned")
+                          "camera_align", "camera_misaligned", "junction_path_lost", "junction_speed_unknown")
             and fresh and speed is not None and 0 < speed < MIN_BRAKE_SPEED):
         keys.add("space")
     if held_turn and speed is not None:

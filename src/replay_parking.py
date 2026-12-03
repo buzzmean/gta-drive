@@ -92,6 +92,8 @@ def replay(path, times=None, *, config=None):
             motion = planner.decide(scene, hud, intent, speed, t, red, recovery_enabled=mission.on_delivery_leg or mission.phase == "UTURN",
                                     speed_estimated=speeds.last_valid != t,
                                     throttle_applied=applied_throttle)
+            if motion.reason == "junction_turn_timeout":
+                mission.pause(motion.reason)
             if mission.state == State.PAUSED:
                 motion = replace(motion, target=0, steer=0, reason=mission.pause_reason, action=None)
             elif mission.foot_active:

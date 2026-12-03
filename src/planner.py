@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate
+from .corridor import Corridor, curved_pavement, evaluate, forward_candidate, wide_turn_surface, visible_road_rows, parking_side_candidate, junction_side_candidate
 from .control import STEER_DEAD_ZONE
 
 
@@ -106,6 +106,9 @@ class TaxiPlanner:
         self.reverse_steer = 0.
         self.behind_until = float("-inf")
         self.junction_until = float("-inf")
+        self.junction_side = self.junction_pending = None
+        self.junction_frames = self.junction_exit_frames = 0
+        self.junction_started = None
         self.demand_since = self.last_decision = None
         self.forward_progress_m = 0.
         self.last_progress_speed = None
@@ -118,6 +121,53 @@ class TaxiPlanner:
         self.road_side = 0
         self.reassess_at = None
         self.diagnostics = {}
+
+    def junction_motion(self, scene, nav, speed, now, following, candidates, estimated):
+        if not following or self.strict_corridor:
+            self.junction_side = self.junction_pending = None
+            self.junction_frames = self.junction_exit_frames = 0
+            return None
+        bearing=nav.gps_angle if nav.has_route_line else None
+        self.diagnostics.update(junction_route_bearing=bearing,junction_route_curve=nav.curvature)
+        if self.junction_side is not None:
+            if now-self.junction_started > self.d["junction_turn_timeout_s"]:
+                return Motion(reason="junction_turn_timeout")
+            straight=(bearing is not None and abs(bearing)<.18
+                      and candidates[0].state==Corridor.CONFIRMED)
+            self.junction_exit_frames=self.junction_exit_frames+1 if straight else 0
+            if self.junction_exit_frames>=3:
+                self.junction_side=self.junction_pending=None
+                self.junction_frames=0
+                return None
+            witness=junction_side_candidate(scene,self.junction_side)
+            self.diagnostics["junction_candidate"]=vars(witness)
+            # After the cross-road rotates into the forward view, a continuous
+            # paved curve can take over; the GPS sign cannot flip a live turn.
+            paved=(witness.state!=Corridor.BLOCKED and (witness.state==Corridor.CONFIRMED or
+                   (candidates[0].state==Corridor.CONFIRMED and curved_pavement(scene,self.junction_side))))
+            if bearing is None or not paved:
+                return Motion(reason="junction_path_lost")
+        else:
+            side=int(np.sign(bearing)) if bearing is not None and abs(bearing)>=.15 and nav.curvature>=.30 else 0
+            witness=junction_side_candidate(scene,side) if side else None
+            self.diagnostics["junction_candidate"]=vars(witness) if witness is not None else None
+            if not side or witness.state!=Corridor.CONFIRMED:
+                self.junction_pending=None
+                self.junction_frames=0
+                return None
+            self.junction_frames=self.junction_frames+1 if side==self.junction_pending else 1
+            self.junction_pending=side
+            if self.junction_frames<3:
+                return Motion(reason="junction_confirming")
+            self.junction_side=side
+            self.junction_started=now
+        if speed is None or estimated:
+            return Motion(reason="junction_speed_unknown")
+        # Brake/coast down before applying a committed, low-speed turn.
+        target=min(self.d["junction_turn_speed"],self.d["max_speed"])
+        if speed>12:
+            return Motion(0.,0.,"junction_approach",True)
+        return Motion(target,self.junction_side*.65,"junction_turn",True)
 
     def road_steering(self, scene, gps, branch):
         lane = scene.lane
@@ -198,6 +248,8 @@ class TaxiPlanner:
             self.demand_since = None
             self.pending, self.confirmations = None, 0
             self.access_frames = 0
+            self.junction_pending = None
+            self.junction_frames = 0
             self.unknown_exit_since = None
         self.last_decision = now
         candidates = [(evaluate(scene, d) if self.strict_corridor else forward_candidate(scene, d, self.d["lookahead_m"]))
@@ -265,7 +317,7 @@ class TaxiPlanner:
         # stops and OCR dropouts. Only sustained observed travel clears it.
         moving = scene.visual_motion
         if (not speed_estimated and speed >= 3 and previous_reason in
-                ("navigate", "pass", "join_road", "appearance_supported_access")):
+                ("navigate", "pass", "join_road", "appearance_supported_access", "junction_turn")):
             self.had_forward_motion = True
         if previous_reason in ("stuck_reverse", "uturn_reverse"):
             self.forward_progress_allowed = False
@@ -277,7 +329,7 @@ class TaxiPlanner:
             distance = (speed+previous_speed)*.5/3.6*elapsed
             if previous_reason in ("stuck_reverse", "uturn_reverse"):
                 self.forward_progress_m = max(0., self.forward_progress_m-distance)
-            elif self.forward_progress_allowed and previous_reason in ("navigate", "pass", "join_road", "appearance_supported_access", "exit_forward"):
+            elif self.forward_progress_allowed and previous_reason in ("navigate", "pass", "join_road", "appearance_supported_access", "exit_forward", "junction_turn"):
                 self.forward_progress_m += distance
         if not self.exhausted and self.forward_progress_m >= self.d["recovery_progress_m"]:
             self.failed.clear()
@@ -398,6 +450,20 @@ class TaxiPlanner:
             return stop("pedestrian", Corridor.BLOCKED)
         if close_object:
             return stop("close_obstacle", Corridor.BLOCKED)
+
+        junction=self.junction_motion(scene,nav,speed,now,following,candidates,speed_estimated)
+        if junction is not None:
+            if can_reverse and speed<=2 and junction.target>=10:
+                if self.demand_since is None:
+                    self.demand_since=now
+            else:
+                self.demand_since=None
+            if self.junction_side is not None:
+                self.road_side=self.junction_side
+            self.diagnostics.update(state="CONFIRMED" if junction.clear_corridor else "UNKNOWN",
+                                    reason=junction.reason,selected=self.junction_side,
+                                    junction_frames=self.junction_frames)
+            return junction
 
         short_return = False
         if edge:

@@ -385,7 +385,7 @@ def main(argv=None):
                     mission.pause("paid_goal_reached")
                 if mission.foot_active:
                     motion = replace(motion, target=0, steer=0, reason="foot_interaction", action=None)
-                if motion.reason == "stuck_unrecoverable" or mission.state == State.PAUSED:
+                if motion.reason in ("stuck_unrecoverable", "junction_turn_timeout") or mission.state == State.PAUSED:
                     worker.cancelled.set()
                     mission.pause(motion.reason)
                     control.pause(mission.pause_reason, previous_epoch)

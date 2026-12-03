@@ -268,6 +268,7 @@ class Scene:
     rear_orientation_verified: bool = False
     camera_axis_locked: bool = False
     lane_geometry_held: bool = False
+    observed_body: tuple | None = None
 
     @property
     def camera_misaligned(self):
@@ -451,6 +452,7 @@ class Perception:
         if not scene.camera_issue and perspective_lane_tube(scene):
             self.previous_lane = scene.lane
             self.previous_lane_stamp = now
+        scene.observed_body = observed_body
         scene.camera_raw_issue = raw_issue
         scene.camera_axis_error = axis
         scene.refined_road_ratio = refined_ratio

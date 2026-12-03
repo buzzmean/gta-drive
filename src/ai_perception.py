@@ -310,7 +310,7 @@ class Perception:
             grass = cv2.inRange(hsv, (25, 45, 28), (85, 255, 220))
             ground.append(bool(np.all((grass > 0).mean(axis=1) >= .55)))
         issue = third_person_issue(road, ego_box, self.ego_mask, frame,
-                                   self.require_taillights) if self.auto_align else None
+                                   self.require_taillights, warm=self.allow_rear_tracking) if self.auto_align else None
         raw_issue = issue
         if self.auto_align and self.require_taillights:
             issue = self.rear_view.update(frame, issue, self.ego_mask, self.allow_rear_tracking)

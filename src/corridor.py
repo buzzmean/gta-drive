@@ -39,7 +39,7 @@ def third_person_rows(height, mask):
     return min(int(.38*height), near-max(1, round(.12*height))), near
 
 
-def paired_tail_lights(frame, box):
+def paired_tail_lights(frame, box, *, warm=False):
     """Match two separated red lenses, including unlit dark-red lenses at night."""
     x1, y1, x2, y2 = box
     crop = frame[max(0, y1):y2, max(0, x1):x2]
@@ -50,7 +50,7 @@ def paired_tail_lights(frame, box):
     body = cv2.resize(crop, (256, 160), interpolation=cv2.INTER_AREA)[72:152]
     h, s, v = cv2.split(cv2.cvtColor(body, cv2.COLOR_BGR2HSV))
     b, g, r = cv2.split(body.astype(np.float32))
-    red = (((h <= 9) | (h >= 170)) & (s >= 60) & (v >= 20)
+    red = (((h <= (15 if warm else 9)) | (h >= 170)) & (s >= 60) & (v >= 20)
            & (r > 1.30*g) & (r > 1.22*b))
     if red.mean() > .25:
         return False
@@ -136,7 +136,7 @@ def wide_rear_visible(frame, box):
     return paired_tail_lights(frame, box)
 
 
-def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_taillights=True):
+def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_taillights=True, *, warm=False):
     h, w = road.shape
     if box:
         x1, y1, x2, y2 = box
@@ -156,7 +156,7 @@ def third_person_issue(road, box, mask=DEFAULT_EGO_MASK, frame=None, require_tai
              int((.5+shift+width/2)*w), int(mask[3]*h))
             for width in (mask[2]-mask[0]+.20, .36, .26, .18)
             for shift in (0., -.04, .04, .08)]
-        if not any(paired_tail_lights(frame, body) for body in bodies):
+        if not any(paired_tail_lights(frame, body, warm=warm) for body in bodies):
             return "rear_lights_unconfirmed"
     if require_taillights and frame is not None:
         # Rear orientation is now visually confirmed (including the wide-box

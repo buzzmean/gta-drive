@@ -465,13 +465,17 @@ def parking_side_candidate(scene, direction):
         return candidate
     from dataclasses import replace
     combined = np.maximum(scene.drivable_area, scene.access_road)
-    supported = _parking_side_candidate(replace(scene, drivable_area=combined, ego_mask=scene.access_ego_mask or scene.ego_mask), direction)
+    # Close only narrow lateral seams; never fill a missing cross-section.
+    small = cv2.resize(combined, (480, 270), interpolation=cv2.INTER_NEAREST)
+    small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, np.ones((1, 13), np.uint8))
+    combined = cv2.resize(small, combined.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    supported = _parking_side_candidate(replace(scene, drivable_area=combined, ego_mask=scene.access_ego_mask or scene.ego_mask), direction, reach=.035)
     if supported.state == Corridor.CONFIRMED:
         return Candidate(direction, Corridor.CONFIRMED, "appearance_supported_side_tube")
     return supported if supported.state == Corridor.BLOCKED else candidate
 
 
-def _parking_side_candidate(scene, direction):
+def _parking_side_candidate(scene, direction, reach=.06):
     fixed = _fixed_parking_side_candidate(scene, direction)
     if fixed.reason != "parking_path_gap":
         return fixed
@@ -480,10 +484,10 @@ def _parking_side_candidate(scene, direction):
     road = cv2.resize(scene.drivable_area, (480, 270), interpolation=cv2.INTER_NEAREST)
     left, roof, right, bottom = scene.ego_mask
     edge = left if direction < 0 else right
-    far, near = int((roof-.06)*270), int(min(.82, bottom-.04)*270)
+    far, near = int((roof-reach)*270), int(min(.82, bottom-.04)*270)
     if near <= far:
         return fixed
-    lo, hi = ((.18, left-.04) if direction < 0 else (right+.04, .82))
+    lo, hi = ((.18, left) if direction < 0 else (right, .82))
     h, w = scene.drivable_area.shape
     for obj in scene.objects:
         x, y, width, height = obj.box
